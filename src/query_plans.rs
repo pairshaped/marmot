@@ -786,6 +786,35 @@ impl<'a> PlanInspector<'a> {
                 .collect::<Vec<_>>();
             (!shared.is_empty()).then_some(shared)
         };
+        // The plan prints a table alias exactly like a CTE name. The plan gate admits
+        // the reads of a recursive walk by node, but a later bare read of a
+        // materialized walk can only be bound by name. When the SQL binds a table
+        // under the name of such a recursive CTE, a bare read of that name could
+        // be either one, and the shared producer lookup above would resolve both to
+        // the CTE. Leave those reads unresolved. Other CTEs keep that lookup.
+        let producer_names = steps
+            .iter()
+            .filter(|producer| {
+                steps
+                    .iter()
+                    .any(|child| child.parent == producer.id && child.detail == "RECURSIVE STEP")
+            })
+            .filter_map(|producer| materialized_name(&producer.detail))
+            .map(str::to_ascii_lowercase)
+            .collect::<BTreeSet<_>>();
+        let names_cte_and_table = |source: &str| {
+            let lowered = source.to_ascii_lowercase();
+            producer_names.contains(&lowered)
+                && aliases
+                    .get(source)
+                    .or_else(|| aliases.get(&lowered))
+                    // A table bound under the name, not the CTE shadowing a table of its own name.
+                    .is_some_and(|names| {
+                        names.iter().any(|name| {
+                            name.to_ascii_lowercase() != lowered && catalog.tables.contains(name)
+                        })
+                    })
+        };
         let mut unresolved_reads = BTreeSet::new();
         let mut reads = BTreeMap::new();
         let exists_probe = |step: &PlanStep| {
@@ -856,10 +885,11 @@ impl<'a> PlanInspector<'a> {
             {
                 ReadInput::Point
             } else if !indexed
-                && bindings
-                    .qualified
-                    .get(source)
-                    .is_some_and(|qualifications| qualifications.len() > 1)
+                && (names_cte_and_table(source)
+                    || bindings
+                        .qualified
+                        .get(source)
+                        .is_some_and(|qualifications| qualifications.len() > 1))
             {
                 unresolved_reads.insert(step.detail.clone());
                 ReadInput::Unknown
@@ -1270,5 +1300,112 @@ mod tests {
         .unwrap();
         assert!(plan.unresolved_reads.is_empty(), "{plan:?}");
         assert!(plan.growing_scans.is_empty(), "{plan:?}");
+    }
+
+    const WALK: &str = "with recursive m(id) as (select id from orgs where parent_id=@org_id union select o.id from orgs o join m on o.parent_id=m.id)";
+
+    fn orgs_connection() -> Connection {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch("create table orgs(id integer primary key, parent_id integer, name text); create index idx_orgs_parent_id on orgs(parent_id);").unwrap();
+        connection
+    }
+
+    #[test]
+    fn query_plans_leave_unresolved_a_name_that_is_both_a_cte_and_a_table_alias() {
+        let connection = orgs_connection();
+        let clean = explain_statement(
+            &connection,
+            &format!("{WALK} select id from m"),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(clean.unresolved_reads.is_empty(), "{clean:?}");
+        // MATERIALIZE form: m is read twice, so SQLite materializes it and later reads are bare.
+        for sql in [
+            format!(
+                "{WALK} select id from m where id in (select id from m) union all select m.id from orgs m"
+            ),
+            format!("{WALK} select m.id from m union all select m.id from orgs m"),
+            format!(
+                "{WALK} select id from m where id in (select id from m) and id in (select m.parent_id from orgs m)"
+            ),
+        ] {
+            let plan = explain_statement(&connection, &sql, &BTreeSet::new()).unwrap();
+            assert!(!plan.unresolved_reads.is_empty(), "{sql}: {plan:?}");
+        }
+        // The same walk read twice with no alias collision stays resolved.
+        let twice = explain_statement(
+            &connection,
+            &format!("{WALK} select id from m where id in (select id from m)"),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(twice.unresolved_reads.is_empty(), "{twice:?}");
+    }
+
+    // The plan gate admits a walk nested in a correlated probe only when an
+    // uncorrelated LIST or SCALAR SUBQUERY lies between them, because SQLite runs
+    // that subquery once per statement. This pins the behavior in the bundled
+    // SQLite (3.51.3 when it was verified): count how often an instrumented
+    // anchor runs. A SQLite upgrade that reruns those subqueries per outer row
+    // fails here, so revisit the gate before changing the expectation.
+    #[test]
+    fn query_plans_gate_relies_on_uncorrelated_subqueries_running_once() {
+        use rusqlite::functions::FunctionFlags;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let connection = Connection::open_in_memory().unwrap();
+        let anchor_runs = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&anchor_runs);
+        connection
+            .create_scalar_function("tick", 1, FunctionFlags::SQLITE_UTF8, move |context| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                context.get::<i64>(0)
+            })
+            .unwrap();
+        connection
+            .execute_batch(
+                "create table orgs(id integer primary key, parent_id integer, name text);
+                 create index idx_orgs_parent_id on orgs(parent_id);
+                 create table results(id integer primary key, org_id integer);
+                 with recursive n(i) as (select 1 union all select i+1 from n where i < 60) insert into orgs select i, i % 10, 'o' || i from n;
+                 with recursive n(i) as (select 1 union all select i+1 from n where i < 50) insert into results select i, (i % 60) + 1 from n;",
+            )
+            .unwrap();
+        let walk = |anchor: &str| {
+            format!(
+                "walk(id) as (select tick(id) from orgs where {anchor} union select o.id from orgs o join walk w on o.parent_id = w.id)"
+            )
+        };
+        let run = |sql: String| {
+            anchor_runs.store(0, Ordering::SeqCst);
+            let mut statement = connection.prepare(&sql).unwrap();
+            let mut rows = statement.query([]).unwrap();
+            while rows.next().unwrap().is_some() {}
+            anchor_runs.load(Ordering::SeqCst)
+        };
+        let plain = walk("parent_id = 5");
+        let once = run(format!("with recursive {plain} select id from walk"));
+        assert!(once > 0);
+        // Uncorrelated scalar and IN-list walks inside a correlated EXISTS run once.
+        let scalar = run(format!(
+            "select r.id from results r where exists (select 1 from orgs o where o.id = r.org_id and (select count(*) from (with recursive {plain} select id from walk)) >= 0)"
+        ));
+        let list = run(format!(
+            "select r.id from results r where exists (select 1 from orgs o where o.id = r.org_id and o.id in (with recursive {plain} select id from walk))"
+        ));
+        assert_eq!((scalar, list), (once, once));
+        // A walk read directly by a correlated probe, or anchored on the outer row, reruns for each row.
+        let direct = run(format!(
+            "select r.id from results r where exists (select 1 from (with recursive {plain} select id from walk) w where w.id = r.org_id)"
+        ));
+        let correlated_anchor = walk("parent_id = r.org_id % 10");
+        let anchored = run(format!(
+            "select r.id from results r where exists (select 1 from (with recursive {correlated_anchor} select id from walk) w where w.id = r.org_id)"
+        ));
+        assert!(
+            direct > once && anchored > once,
+            "{direct} {anchored} {once}"
+        );
     }
 }
