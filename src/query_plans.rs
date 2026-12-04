@@ -28,6 +28,54 @@ fn identifier(token: &Token) -> Option<&str> {
     }
 }
 
+// Counts name bindings the table-alias parser does not see: a CTE definition
+// (`name [(columns)] as [not] [materialized] (`, in any scope) and a derived-table
+// alias (`) [as] name`).
+fn count_bound_names(tokens: &[Token], counts: &mut BTreeMap<String, usize>) {
+    let word_is = |at: usize, expected: &str| matches!(tokens.get(at), Some(Token::Word(word)) if word.eq_ignore_ascii_case(expected));
+    for (index, token) in tokens.iter().enumerate() {
+        let after_paren = index > 0
+            && (tokens[index - 1] == Token::CloseParen
+                || (index > 1
+                    && word_is(index - 1, "as")
+                    && tokens[index - 2] == Token::CloseParen));
+        if after_paren && let Some(name) = identifier(token) {
+            *counts.entry(name.to_ascii_lowercase()).or_default() += 1;
+        }
+        let Some(name) = identifier(token) else {
+            continue;
+        };
+        let mut next = index + 1;
+        if tokens.get(next) == Some(&Token::OpenParen) {
+            let mut depth = 0usize;
+            while let Some(token) = tokens.get(next) {
+                match token {
+                    Token::OpenParen => depth += 1,
+                    Token::CloseParen => depth -= 1,
+                    _ => {}
+                }
+                next += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        if !word_is(next, "as") {
+            continue;
+        }
+        next += 1;
+        if word_is(next, "not") {
+            next += 1;
+        }
+        if word_is(next, "materialized") {
+            next += 1;
+        }
+        if tokens.get(next) == Some(&Token::OpenParen) {
+            *counts.entry(name.to_ascii_lowercase()).or_default() += 1;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PlanStep {
     pub id: i64,
@@ -58,6 +106,11 @@ struct Catalog {
 
 struct Aliases {
     tables: BTreeMap<String, BTreeSet<String>>,
+    // How many times the SQL (views included) binds each lowercase name: as a
+    // table or view alias, a derived-table alias or a CTE name, in any scope.
+    // A column alias spelled like the name also counts; that false positive
+    // only asks for a rename.
+    bound_names: BTreeMap<String, usize>,
     qualified: BTreeMap<String, BTreeSet<bool>>,
     source_hash: String,
     sources: Vec<SqlSource>,
@@ -144,6 +197,7 @@ impl Catalog {
     fn aliases(&self, sql: &str) -> Aliases {
         let mut aliases: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut qualified: BTreeMap<String, BTreeSet<bool>> = BTreeMap::new();
+        let mut bound_names: BTreeMap<String, usize> = BTreeMap::new();
         let mut pending = vec![sql.to_owned()];
         let mut visited = BTreeSet::new();
         let mut sources = Vec::new();
@@ -238,6 +292,10 @@ impl Catalog {
                         .insert(name);
                 }
             }
+            count_bound_names(&tokens, &mut bound_names);
+            for alias in bindings.iter().filter_map(|binding| binding.alias.as_ref()) {
+                *bound_names.entry(alias.to_ascii_lowercase()).or_default() += 1;
+            }
             for binding in bindings {
                 let name = binding.alias.clone().unwrap_or_else(|| {
                     binding
@@ -270,6 +328,7 @@ impl Catalog {
         );
         Aliases {
             tables: aliases,
+            bound_names,
             qualified,
             source_hash: hash,
             sources,
@@ -786,13 +845,12 @@ impl<'a> PlanInspector<'a> {
                 .collect::<Vec<_>>();
             (!shared.is_empty()).then_some(shared)
         };
-        // The plan prints a table alias exactly like a CTE name. The plan gate admits
-        // the reads of a recursive walk by node, but a later bare read of a
-        // materialized walk can only be bound by name. When the SQL binds a table
-        // under the name of such a recursive CTE, a bare read of that name could
-        // be either one, and the shared producer lookup above would resolve both to
-        // the CTE. Leave those reads unresolved. Other CTEs keep that lookup.
-        let producer_names = steps
+        // The plan prints a table, view or derived-table alias exactly like a CTE
+        // name, and a later bare read of a materialized walk can only be bound by
+        // name. When the SQL binds the name of a recursive CTE the plan walks more
+        // than once, in any scope, a bare read of it could be any of them: leave
+        // those reads unresolved. Other CTEs keep the producer lookup above.
+        let walk_names = steps
             .iter()
             .filter(|producer| {
                 steps
@@ -802,18 +860,13 @@ impl<'a> PlanInspector<'a> {
             .filter_map(|producer| materialized_name(&producer.detail))
             .map(str::to_ascii_lowercase)
             .collect::<BTreeSet<_>>();
-        let names_cte_and_table = |source: &str| {
+        let name_bound_twice = |source: &str| {
             let lowered = source.to_ascii_lowercase();
-            producer_names.contains(&lowered)
-                && aliases
-                    .get(source)
-                    .or_else(|| aliases.get(&lowered))
-                    // A table bound under the name, not the CTE shadowing a table of its own name.
-                    .is_some_and(|names| {
-                        names.iter().any(|name| {
-                            name.to_ascii_lowercase() != lowered && catalog.tables.contains(name)
-                        })
-                    })
+            walk_names.contains(&lowered)
+                && bindings
+                    .bound_names
+                    .get(&lowered)
+                    .is_some_and(|count| *count > 1)
         };
         let mut unresolved_reads = BTreeSet::new();
         let mut reads = BTreeMap::new();
@@ -885,7 +938,7 @@ impl<'a> PlanInspector<'a> {
             {
                 ReadInput::Point
             } else if !indexed
-                && (names_cte_and_table(source)
+                && (name_bound_twice(source)
                     || bindings
                         .qualified
                         .get(source)
@@ -1306,7 +1359,7 @@ mod tests {
 
     fn orgs_connection() -> Connection {
         let connection = Connection::open_in_memory().unwrap();
-        connection.execute_batch("create table orgs(id integer primary key, parent_id integer, name text); create index idx_orgs_parent_id on orgs(parent_id);").unwrap();
+        connection.execute_batch("create table orgs(id integer primary key, parent_id integer, name text); create index idx_orgs_parent_id on orgs(parent_id); create view kids as select id, parent_id from orgs where parent_id = 7;").unwrap();
         connection
     }
 
@@ -1328,6 +1381,16 @@ mod tests {
             format!("{WALK} select m.id from m union all select m.id from orgs m"),
             format!(
                 "{WALK} select id from m where id in (select id from m) and id in (select m.parent_id from orgs m)"
+            ),
+            // A view, a derived table or a nested CTE bound under the walk's name.
+            format!(
+                "{WALK} select id from m where id in (select id from m) and id in (select m.parent_id from kids m)"
+            ),
+            format!(
+                "{WALK} select id from m where id in (select id from m) and id in (select m.parent_id from (select parent_id from orgs where parent_id = 7 limit 100) m)"
+            ),
+            format!(
+                "{WALK} select id from m where id in (select id from m) and id in (with m(parent_id) as (select parent_id from orgs where parent_id = 7 limit 100) select parent_id from m)"
             ),
         ] {
             let plan = explain_statement(&connection, &sql, &BTreeSet::new()).unwrap();
