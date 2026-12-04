@@ -108,8 +108,8 @@ struct Aliases {
     tables: BTreeMap<String, BTreeSet<String>>,
     // How many times the SQL (views included) binds each lowercase name: as a
     // table or view alias, a derived-table alias or a CTE name, in any scope.
-    // A column alias spelled like the name also counts; that false positive
-    // only asks for a rename.
+    // Anything written `) [as] name` counts, so a column alias after a closing
+    // parenthesis (`count(*) as m`) is a false positive that only asks for a rename.
     bound_names: BTreeMap<String, usize>,
     qualified: BTreeMap<String, BTreeSet<bool>>,
     source_hash: String,
@@ -847,9 +847,10 @@ impl<'a> PlanInspector<'a> {
         };
         // The plan prints a table, view or derived-table alias exactly like a CTE
         // name, and a later bare read of a materialized walk can only be bound by
-        // name. When the SQL binds the name of a recursive CTE the plan walks more
-        // than once, in any scope, a bare read of it could be any of them: leave
-        // those reads unresolved. Other CTEs keep the producer lookup above.
+        // name. When a recursive CTE the plan walks shares its name with a catalog
+        // table or view, or the SQL binds the name more than once, in any scope, a
+        // bare read of it could be any of them: leave those reads unresolved.
+        // Renaming the CTE fixes it. Other CTEs keep the producer lookup above.
         let walk_names = steps
             .iter()
             .filter(|producer| {
@@ -860,13 +861,15 @@ impl<'a> PlanInspector<'a> {
             .filter_map(|producer| materialized_name(&producer.detail))
             .map(str::to_ascii_lowercase)
             .collect::<BTreeSet<_>>();
-        let name_bound_twice = |source: &str| {
+        let name_is_ambiguous = |source: &str| {
             let lowered = source.to_ascii_lowercase();
             walk_names.contains(&lowered)
-                && bindings
-                    .bound_names
-                    .get(&lowered)
-                    .is_some_and(|count| *count > 1)
+                && (catalog.tables.contains(&lowered)
+                    || catalog.views.contains_key(&lowered)
+                    || bindings
+                        .bound_names
+                        .get(&lowered)
+                        .is_some_and(|count| *count > 1))
         };
         let mut unresolved_reads = BTreeSet::new();
         let mut reads = BTreeMap::new();
@@ -938,7 +941,7 @@ impl<'a> PlanInspector<'a> {
             {
                 ReadInput::Point
             } else if !indexed
-                && (name_bound_twice(source)
+                && (name_is_ambiguous(source)
                     || bindings
                         .qualified
                         .get(source)
@@ -1359,7 +1362,7 @@ mod tests {
 
     fn orgs_connection() -> Connection {
         let connection = Connection::open_in_memory().unwrap();
-        connection.execute_batch("create table orgs(id integer primary key, parent_id integer, name text); create index idx_orgs_parent_id on orgs(parent_id); create view kids as select id, parent_id from orgs where parent_id = 7;").unwrap();
+        connection.execute_batch("create table orgs(id integer primary key, parent_id integer, name text); create index idx_orgs_parent_id on orgs(parent_id); create table members(id integer primary key, parent_id integer, name text); create view kids as select id, parent_id, name from orgs where parent_id = 7;").unwrap();
         connection
     }
 
@@ -1404,6 +1407,32 @@ mod tests {
         )
         .unwrap();
         assert!(twice.unresolved_reads.is_empty(), "{twice:?}");
+    }
+
+    #[test]
+    fn query_plans_leave_unresolved_a_walk_named_like_a_table_or_view() {
+        let connection = orgs_connection();
+        for name in ["members", "kids", "MEMBERS"] {
+            let walk = WALK
+                .replace("m(id)", &format!("{name}(id)"))
+                .replace("join m on", &format!("join {name} on"))
+                .replace("m.id", &format!("{name}.id"));
+            // The walk sits in a scalar subquery; the outer, unaliased read of the real
+            // table or view prints like the walk's own reads.
+            let sql = format!(
+                "select ({walk} select count(*) from {name} where id in (select id from {name})) a, (select count(*) from {name} where name = 'x') b"
+            );
+            let plan = explain_statement(&connection, &sql, &BTreeSet::new()).unwrap();
+            assert!(!plan.unresolved_reads.is_empty(), "{sql}: {plan:?}");
+        }
+        // A walk whose name no table or view uses stays resolved.
+        let plan = explain_statement(
+            &connection,
+            &format!("{WALK} select id from m where id in (select id from m)"),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(plan.unresolved_reads.is_empty(), "{plan:?}");
     }
 
     // The plan gate admits a walk nested in a correlated probe only when an
