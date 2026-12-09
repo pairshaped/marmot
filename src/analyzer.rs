@@ -1985,9 +1985,6 @@ fn insert_into_index(tokens: &[Token], insert_index: usize) -> Option<usize> {
     None
 }
 
-/// A cast types a parameter only when the parameter is its direct operand, `CAST(@x AS T)`,
-/// possibly through parentheses. A parameter nested deeper in the operand keeps its own
-/// inference, as if the cast were not there; a cast inside the operand is read in its own right.
 /// One `CAST(<operand> AS <type>)`: the operand's token range (parentheses around a lone
 /// operand stripped) and the cast's whole span, both as indexes into the statement's tokens.
 struct CastSpan {
@@ -2027,8 +2024,12 @@ fn cast_spans(tokens: &[Token]) -> Vec<CastSpan> {
     spans
 }
 
-/// A parameter that is a cast's direct operand, `CAST(@x AS T)`, possibly through
-/// parentheses, takes the cast's type.
+/// A cast types a parameter when the parameter is its direct operand, `CAST(@x AS T)`,
+/// possibly through parentheses. A parameter nested deeper in the operand does not take the
+/// cast's type here: it keeps whatever the other inference stages give it (a comparison, a
+/// `datetime(@t, 'unixepoch')`, a literal), and a cast inside the operand is read in its own
+/// right. Only a nested parameter that nothing else typed falls back to the nearest enclosing
+/// cast (see `enclosing_cast_parameter_inferences`), which is a better guess than String.
 fn cast_parameter_inferences(tokens: &[Token]) -> BTreeMap<String, ParameterInference> {
     let keys_by_index = parameter_keys_by_index(tokens);
     let mut inferences = BTreeMap::new();
@@ -2049,7 +2050,9 @@ fn cast_parameter_inferences(tokens: &[Token]) -> BTreeMap<String, ParameterInfe
 }
 
 /// The type of the nearest enclosing cast, for a parameter nested in a cast's expression.
-/// It applies only to a parameter that nothing else inferred a type for.
+/// It applies only to a parameter that no other stage typed, and it runs before the null-guard
+/// pass so such a parameter can still be nullable. A fallback parameter takes the cast's type
+/// rather than the default String; that guess is a decision, not an accident.
 fn enclosing_cast_parameter_inferences(tokens: &[Token]) -> BTreeMap<String, ParameterInference> {
     let keys_by_index = parameter_keys_by_index(tokens);
     let mut inferences = BTreeMap::new();
@@ -9080,6 +9083,44 @@ mod tests {
             .collect()
     }
 
+    /// The same, with each parameter's nullability.
+    fn inferred_parameter_details(sql: &str) -> Vec<(String, ValueType, bool)> {
+        let dir = tempdir().unwrap();
+        let database = dir.path().join("app.sqlite3");
+        let conn = Connection::open(&database).unwrap();
+        conn.execute_batch(
+            "create table events (id integer primary key, amount integer not null, label text not null);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let source_root = dir.path().join("src");
+        let module_dir = source_root.join("events");
+        fs::create_dir_all(&module_dir).unwrap();
+        write_sql_file(&module_dir, "find_events.sql", sql);
+
+        let project = analyze_project(&Config {
+            database,
+            source_root,
+            output: dir.path().join("generated"),
+            target: Target::Rust,
+            check: false,
+            temporal: Default::default(),
+        })
+        .unwrap();
+        project.queries[0]
+            .parameters
+            .iter()
+            .map(|parameter| {
+                (
+                    parameter.name.clone(),
+                    parameter.column_type.clone(),
+                    parameter.nullable,
+                )
+            })
+            .collect()
+    }
+
     #[test]
     fn a_cast_types_its_direct_operand_and_is_the_fallback_for_nested_parameters() {
         let named = |name: &str, column_type| (name.to_string(), column_type);
@@ -9130,6 +9171,46 @@ mod tests {
                 named("q", ValueType::String),
                 named("inner", ValueType::I64)
             ]
+        );
+    }
+
+    #[test]
+    fn a_parameter_with_no_inference_falls_back_to_the_enclosing_cast_and_stays_nullable() {
+        assert_eq!(
+            inferred_parameter_details(
+                "select cast(exists(select 1 from events where @clock is null) as boolean) as flag from events"
+            ),
+            [("clock".to_string(), ValueType::Bool, true)]
+        );
+    }
+
+    #[test]
+    fn an_early_stage_inference_nested_in_a_cast_keeps_its_own_type() {
+        assert_eq!(
+            inferred_parameter_types(
+                "select cast(exists(select 1 from events where datetime(@t, 'unixepoch') > label) as boolean) as flag from events"
+            ),
+            [("t".to_string(), ValueType::I64)]
+        );
+    }
+
+    #[test]
+    fn a_comparison_overrides_a_direct_cast() {
+        assert_eq!(
+            inferred_parameter_types(
+                "select id from events where cast(@a as text) = '' and amount = @a"
+            ),
+            [("a".to_string(), ValueType::I64)]
+        );
+    }
+
+    #[test]
+    fn a_numeric_literal_beside_a_parameter_beats_the_enclosing_text_cast() {
+        assert_eq!(
+            inferred_parameter_types(
+                "select cast(exists(select 1 from events where @n > 0) as text) as flag from events"
+            ),
+            [("n".to_string(), ValueType::I64)]
         );
     }
 
