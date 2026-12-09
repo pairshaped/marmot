@@ -1982,42 +1982,46 @@ fn insert_into_index(tokens: &[Token], insert_index: usize) -> Option<usize> {
     None
 }
 
+/// A cast types a parameter only when the parameter is its direct operand, `CAST(@x AS T)`,
+/// possibly through parentheses. A parameter nested deeper in the operand keeps its own
+/// inference, as if the cast were not there; a cast inside the operand is read in its own right.
 fn cast_parameter_inferences(tokens: &[Token]) -> BTreeMap<String, ParameterInference> {
     let keys_by_index = parameter_keys_by_index(tokens);
     let mut inferences = BTreeMap::new();
-    let mut index = 0usize;
 
-    while index < tokens.len() {
-        if !token_is_word(&tokens[index], "CAST")
-            || !matches!(tokens.get(index + 1), Some(Token::OpenParen))
+    for (index, token) in tokens.iter().enumerate() {
+        if !token_is_word(token, "CAST") || !matches!(tokens.get(index + 1), Some(Token::OpenParen))
         {
-            index += 1;
             continue;
         }
 
-        let (inside, after_cast) = collect_balanced_parens(tokens, index + 1);
+        let (inside, _) = collect_balanced_parens(tokens, index + 1);
         let Some(as_index) = top_level_as_index(inside) else {
-            index = after_cast;
             continue;
         };
         let Some(declared_type) = cast_declared_type(inside, as_index) else {
-            index = after_cast;
             continue;
         };
 
-        for token_index in index + 2..after_cast.saturating_sub(1) {
-            if let Some(key) = keys_by_index.get(&token_index) {
-                inferences.insert(
-                    key.clone(),
-                    ParameterInference {
-                        column_type: ValueType::from_sqlite_type(&declared_type),
-                        nullable: false,
-                    },
-                );
-            }
+        let mut start = index + 2;
+        let mut end = index + 2 + as_index;
+        while matches!(tokens.get(start), Some(Token::OpenParen))
+            && collect_balanced_parens(tokens, start).1 == end
+        {
+            start += 1;
+            end -= 1;
         }
-
-        index = after_cast;
+        if end == start + 1
+            && let Some(key) = keys_by_index.get(&start)
+        {
+            inferences.insert(
+                key.clone(),
+                ParameterInference {
+                    column_type: ValueType::from_sqlite_type(&declared_type),
+                    nullable: false,
+                },
+            );
+        }
     }
 
     inferences
@@ -8998,6 +9002,77 @@ mod tests {
                 column_type: ValueType::I64,
                 nullable: false,
             }]
+        );
+    }
+
+    /// The parameter types Marmot infers for one query over `events(id, amount, label)`.
+    fn inferred_parameter_types(sql: &str) -> Vec<(String, ValueType)> {
+        let dir = tempdir().unwrap();
+        let database = dir.path().join("app.sqlite3");
+        let conn = Connection::open(&database).unwrap();
+        conn.execute_batch(
+            "create table events (id integer primary key, amount integer not null, label text not null);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let source_root = dir.path().join("src");
+        let module_dir = source_root.join("events");
+        fs::create_dir_all(&module_dir).unwrap();
+        write_sql_file(&module_dir, "find_events.sql", sql);
+
+        let project = analyze_project(&Config {
+            database,
+            source_root,
+            output: dir.path().join("generated"),
+            target: Target::Rust,
+            check: false,
+            temporal: Default::default(),
+        })
+        .unwrap();
+        project.queries[0]
+            .parameters
+            .iter()
+            .map(|parameter| (parameter.name.clone(), parameter.column_type.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn a_cast_types_only_its_direct_operand() {
+        let named = |name: &str, column_type| (name.to_string(), column_type);
+
+        // Direct operand, bare and through any number of parentheses.
+        assert_eq!(
+            inferred_parameter_types("select id from events where cast(@a as text) = ''"),
+            [named("a", ValueType::String)]
+        );
+        assert_eq!(
+            inferred_parameter_types("select id from events where cast((@a) as text) = ''"),
+            [named("a", ValueType::String)]
+        );
+        assert_eq!(
+            inferred_parameter_types("select id from events where cast(((@a)) as text) = ''"),
+            [named("a", ValueType::String)]
+        );
+
+        // Nested in the operand: the parameter keeps the type its own context gives it.
+        assert_eq!(
+            inferred_parameter_types(
+                "select cast(exists(select 1 from events where amount = @p) as boolean) as flag from events"
+            ),
+            [named("p", ValueType::I64)]
+        );
+
+        // Several levels deep, including a nested cast over a different parameter.
+        assert_eq!(
+            inferred_parameter_types(
+                "select cast(case when exists(select 1 from events e where e.label = @q \
+                 and e.amount = cast(@inner as integer)) then 1 else 0 end as boolean) as flag from events"
+            ),
+            [
+                named("q", ValueType::String),
+                named("inner", ValueType::I64)
+            ]
         );
     }
 
