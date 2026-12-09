@@ -1607,6 +1607,9 @@ fn parameter_inferences(
     for (key, inference) in update_set_parameter_inferences(&tokens, &schema, &table_refs) {
         inferences.insert(key, inference);
     }
+    for (key, inference) in enclosing_cast_parameter_inferences(&tokens) {
+        inferences.entry(key).or_insert(inference);
+    }
     for key in null_guard_parameter_keys(&tokens) {
         inferences
             .entry(key)
@@ -1985,24 +1988,28 @@ fn insert_into_index(tokens: &[Token], insert_index: usize) -> Option<usize> {
 /// A cast types a parameter only when the parameter is its direct operand, `CAST(@x AS T)`,
 /// possibly through parentheses. A parameter nested deeper in the operand keeps its own
 /// inference, as if the cast were not there; a cast inside the operand is read in its own right.
-fn cast_parameter_inferences(tokens: &[Token]) -> BTreeMap<String, ParameterInference> {
-    let keys_by_index = parameter_keys_by_index(tokens);
-    let mut inferences = BTreeMap::new();
+/// One `CAST(<operand> AS <type>)`: the operand's token range (parentheses around a lone
+/// operand stripped) and the cast's whole span, both as indexes into the statement's tokens.
+struct CastSpan {
+    declared_type: String,
+    operand: std::ops::Range<usize>,
+    inside: std::ops::Range<usize>,
+}
 
+fn cast_spans(tokens: &[Token]) -> Vec<CastSpan> {
+    let mut spans = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
         if !token_is_word(token, "CAST") || !matches!(tokens.get(index + 1), Some(Token::OpenParen))
         {
             continue;
         }
-
-        let (inside, _) = collect_balanced_parens(tokens, index + 1);
+        let (inside, after_cast) = collect_balanced_parens(tokens, index + 1);
         let Some(as_index) = top_level_as_index(inside) else {
             continue;
         };
         let Some(declared_type) = cast_declared_type(inside, as_index) else {
             continue;
         };
-
         let mut start = index + 2;
         let mut end = index + 2 + as_index;
         while matches!(tokens.get(start), Some(Token::OpenParen))
@@ -2011,19 +2018,55 @@ fn cast_parameter_inferences(tokens: &[Token]) -> BTreeMap<String, ParameterInfe
             start += 1;
             end -= 1;
         }
-        if end == start + 1
-            && let Some(key) = keys_by_index.get(&start)
+        spans.push(CastSpan {
+            declared_type,
+            operand: start..end,
+            inside: index + 2..after_cast.saturating_sub(1),
+        });
+    }
+    spans
+}
+
+/// A parameter that is a cast's direct operand, `CAST(@x AS T)`, possibly through
+/// parentheses, takes the cast's type.
+fn cast_parameter_inferences(tokens: &[Token]) -> BTreeMap<String, ParameterInference> {
+    let keys_by_index = parameter_keys_by_index(tokens);
+    let mut inferences = BTreeMap::new();
+    for span in cast_spans(tokens) {
+        if span.operand.len() == 1
+            && let Some(key) = keys_by_index.get(&span.operand.start)
         {
             inferences.insert(
                 key.clone(),
                 ParameterInference {
-                    column_type: ValueType::from_sqlite_type(&declared_type),
+                    column_type: ValueType::from_sqlite_type(&span.declared_type),
                     nullable: false,
                 },
             );
         }
     }
+    inferences
+}
 
+/// The type of the nearest enclosing cast, for a parameter nested in a cast's expression.
+/// It applies only to a parameter that nothing else inferred a type for.
+fn enclosing_cast_parameter_inferences(tokens: &[Token]) -> BTreeMap<String, ParameterInference> {
+    let keys_by_index = parameter_keys_by_index(tokens);
+    let mut inferences = BTreeMap::new();
+    // Casts are listed outer before inner, so an inner cast's type replaces its outer one.
+    for span in cast_spans(tokens) {
+        for token_index in span.inside {
+            if let Some(key) = keys_by_index.get(&token_index) {
+                inferences.insert(
+                    key.clone(),
+                    ParameterInference {
+                        column_type: ValueType::from_sqlite_type(&span.declared_type),
+                        nullable: false,
+                    },
+                );
+            }
+        }
+    }
     inferences
 }
 
@@ -9038,7 +9081,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cast_types_only_its_direct_operand() {
+    fn a_cast_types_its_direct_operand_and_is_the_fallback_for_nested_parameters() {
         let named = |name: &str, column_type| (name.to_string(), column_type);
 
         // Direct operand, bare and through any number of parentheses.
@@ -9055,12 +9098,26 @@ mod tests {
             [named("a", ValueType::String)]
         );
 
-        // Nested in the operand: the parameter keeps the type its own context gives it.
+        // Nested in the operand with an inference of its own: that inference wins over the cast.
         assert_eq!(
             inferred_parameter_types(
                 "select cast(exists(select 1 from events where amount = @p) as boolean) as flag from events"
             ),
             [named("p", ValueType::I64)]
+        );
+
+        // Nested with no inference of its own: the enclosing cast's type applies.
+        assert_eq!(
+            inferred_parameter_types("select cast(not @flag as boolean) as f from events"),
+            [named("flag", ValueType::Bool)]
+        );
+
+        // A nested direct cast keeps its own type; a sibling with no inference takes the outer cast's.
+        assert_eq!(
+            inferred_parameter_types(
+                "select cast(not @b or cast(@a as integer) = 1 as boolean) as f from events"
+            ),
+            [named("b", ValueType::Bool), named("a", ValueType::I64)]
         );
 
         // Several levels deep, including a nested cast over a different parameter.
