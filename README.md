@@ -645,9 +645,9 @@ The input fingerprint includes:
 
 - Effective target configuration after CLI and environment overrides, temporal
   settings, serialization settings, and the selected config file's bytes.
-- Discovered companion SQL paths and bytes, and their adjacent Rust module
-  paths. Rust module contents are checked by `--check`; editing a function
-  body alone does not require SQL generation.
+- Discovered companion SQL paths and bytes, and their adjacent module
+  paths (`.rs`, or `.ts` for TypeScript). Rust module contents are checked by
+  `--check`; editing a function body alone does not require SQL generation.
 - View SQL membership and bytes under both `source_root/db_views` and
   `view_source_root/db_views`, including when those roots differ.
 - Migration and configured bootstrap SQL membership and bytes, and `init_sql`.
@@ -786,8 +786,10 @@ type follows direct column references (joins, aliases, `RETURNING`, comparisons,
 Prepared mutation batches (`-- batch`), column substitution (`-- columns:`) and
 scoped IDs (`-- produces:`, `-- consumes:`) fail generation naming the directive
 and query. Rust-only settings (`serialize_modules`, `public_bindings`,
-`no_debug_bindings`) are ignored. `inspect`-style commands that find SQL files
-through Rust companions (`query-plans`) still look for `NAME.rs`.
+`no_debug_bindings`) are ignored. `check-plans` and `changed-statements` find
+`NAME.sql` through `NAME.ts` when the owner's `marmot.toml` sets
+`target = "typescript"`. They take no `--target` flag; each owner config
+(`--owner-config`) supplies its own target, and Rust is the default.
 
 ### Tests
 

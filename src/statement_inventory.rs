@@ -7,6 +7,8 @@ use std::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::config::Target;
+
 type InventoryResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub struct Request {
@@ -175,7 +177,7 @@ fn roots(
     platform: &Path,
     files: &BTreeSet<PathBuf>,
     owners: &[PathBuf],
-) -> InventoryResult<BTreeSet<PathBuf>> {
+) -> InventoryResult<BTreeSet<(PathBuf, Target)>> {
     let mut roots = BTreeSet::new();
     for owner in owners {
         let path = platform.join(relative(owner)?);
@@ -184,27 +186,31 @@ fn roots(
         }
         let config = crate::FileConfig::from_toml_str(&blob(request, commit, &path)?)
             .map_err(|_| "Invalid declared SQL owner configuration")?;
-        roots.insert(platform.join(relative(
-            config.source_root.as_deref().unwrap_or(Path::new("src")),
-        )?));
+        let target = config.target.unwrap_or(Target::Rust);
+        roots.insert((
+            platform.join(relative(
+                config.source_root.as_deref().unwrap_or(Path::new("src")),
+            )?),
+            target,
+        ));
         for database in config.databases.values() {
             if let Some(source) = &database.source_root {
-                roots.insert(platform.join(relative(source)?));
+                roots.insert((platform.join(relative(source)?), target));
             }
         }
     }
     Ok(roots)
 }
 
-fn owned(path: &Path, roots: &BTreeSet<PathBuf>, files: &BTreeSet<PathBuf>) -> bool {
+fn owned(path: &Path, roots: &BTreeSet<(PathBuf, Target)>, files: &BTreeSet<PathBuf>) -> bool {
     files.contains(path)
         && path.extension().is_some_and(|ext| ext == "sql")
         && !path
             .components()
             .any(|part| part.as_os_str() == "generated")
-        && files.contains(&path.with_extension("rs"))
-        && roots.iter().any(|root| {
-            path.starts_with(root)
+        && roots.iter().any(|(root, target)| {
+            files.contains(&path.with_extension(crate::companion_extension(*target)))
+                && path.starts_with(root)
                 && !path
                     .parent()
                     .into_iter()
@@ -881,5 +887,60 @@ mod tests {
             "src/nested/inner.sql#inner"
         );
         assert!(registered.changes[0].before.is_none() && registered.changes[0].after.is_some());
+    }
+
+    /// Commit a platform with `source_root='src'`, then add `items.sql`.
+    fn inventory_with_module(config: &str, module: &str) -> Inventory {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::create_dir_all(root.join("app/src")).unwrap();
+        fs::write(root.join("app/marmot.toml"), config).unwrap();
+        fs::write(root.join("app/src").join(module), "").unwrap();
+        git(root, &["init", "-b", "master"]);
+        git(root, &["config", "user.name", "Dave Rapin"]);
+        git(root, &["config", "user.email", "dave@rapin.com"]);
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "Module"]);
+        let base = git(root, &["rev-parse", "HEAD"]);
+        fs::write(root.join("app/src/items.sql"), "-- func: names\nselect 1\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "Add SQL"]);
+        run(&Request {
+            repository: root.into(),
+            platform_root: "app".into(),
+            base,
+            owner_configs: vec!["marmot.toml".into()],
+            before_owner_configs: None,
+        })
+        .unwrap()
+    }
+
+    const TYPESCRIPT_OWNER: &str =
+        "[tools.marmot]\ntarget='typescript'\nsource_root='src'\ndatabase='unused.db'\n";
+    const RUST_OWNER: &str = "[tools.marmot]\nsource_root='src'\ndatabase='unused.db'\n";
+
+    #[test]
+    fn typescript_owner_sees_sql_with_a_ts_companion() {
+        let inventory = inventory_with_module(TYPESCRIPT_OWNER, "items.ts");
+        assert_eq!(inventory.changes.len(), 1);
+        assert_eq!(inventory.changes[0].statement, "src/items.sql#names");
+    }
+
+    #[test]
+    fn typescript_owner_ignores_sql_with_only_an_rs_companion() {
+        assert!(
+            inventory_with_module(TYPESCRIPT_OWNER, "items.rs")
+                .changes
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn rust_owner_ignores_sql_with_only_a_ts_companion() {
+        assert!(
+            inventory_with_module(RUST_OWNER, "items.ts")
+                .changes
+                .is_empty()
+        );
     }
 }

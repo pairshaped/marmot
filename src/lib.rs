@@ -28,7 +28,7 @@ pub mod views;
 
 pub use analyzer::{analyze_project, analyze_project_with_sources};
 pub use config::{Config, FileConfig, Target};
-pub use discovery::{discover_sql_files, discover_sql_files_for};
+pub use discovery::{companion_extension, discover_sql_files, discover_sql_files_for};
 pub use emit::{emit_project, emit_project_with_serialize_modules};
 pub use error::{Error, Result};
 pub use marmot_derive::FromSqlRow;

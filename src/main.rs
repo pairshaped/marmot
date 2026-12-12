@@ -358,12 +358,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .ok_or("check-plans requires one configured database")?;
             let mut roots = Vec::new();
             if owner_config.is_empty() {
-                roots.push(
+                roots.push((
                     file_config
                         .source_root
                         .clone()
                         .ok_or("check-plans requires source_root")?,
-                );
+                    file_config.target.unwrap_or(Target::Rust),
+                ));
             } else {
                 for path in owner_config {
                     let owner = FileConfig::read_optional(&path)?;
@@ -376,11 +377,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         )
                         .into());
                     }
-                    roots.push(
+                    roots.push((
                         owner
                             .source_root
                             .ok_or_else(|| format!("{} has no source_root", path.display()))?,
-                    );
+                        owner.target.unwrap_or(Target::Rust),
+                    ));
                 }
             }
             let schema = schema

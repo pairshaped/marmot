@@ -9,6 +9,15 @@ pub fn discover_sql_files(source_root: &Path) -> Result<Vec<SqlFile>> {
     discover_sql_files_for(source_root, Target::Rust)
 }
 
+/// The extension of the module that owns a `NAME.sql` file: `rs` for Rust and
+/// `ts` for TypeScript.
+pub fn companion_extension(target: Target) -> &'static str {
+    match target {
+        Target::Rust => "rs",
+        Target::TypeScript => "ts",
+    }
+}
+
 /// Companion SQL files for a target: `NAME.sql` belongs to a module `NAME.rs`
 /// for Rust and `NAME.ts` for TypeScript.
 pub fn discover_sql_files_for(source_root: &Path, target: Target) -> Result<Vec<SqlFile>> {
@@ -74,11 +83,7 @@ fn companion_module_name(
     let Some(parent) = path.parent() else {
         return Ok(None);
     };
-    let extension = match target {
-        Target::Rust => "rs",
-        Target::TypeScript => "ts",
-    };
-    let companion = parent.join(format!("{stem}.{extension}"));
+    let companion = parent.join(format!("{stem}.{}", companion_extension(target)));
     if companion.exists() {
         let Some(module_name) = generated_module_name(source_root, path) else {
             return Ok(None);

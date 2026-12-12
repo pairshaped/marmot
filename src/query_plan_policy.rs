@@ -1,4 +1,5 @@
 //! Audit companion SQL plans with explicit, source-bound exceptions.
+use crate::config::Target;
 use crate::query_plans::{PlanInspector, StatementPlan, digest, normalized_tokens};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -785,7 +786,7 @@ pub fn write_baseline(path: &Path, baseline: &Baseline) -> Result<(), Error> {
 
 pub fn check_schema(
     schema: &Path,
-    source_roots: &[PathBuf],
+    source_roots: &[(PathBuf, Target)],
     init_sql: Option<&Path>,
     label_root: &Path,
     policy: &Policy,
@@ -805,12 +806,27 @@ pub fn check_schema(
         source,
     })?;
     connection.execute_batch(&sql)?;
-    check_sources(&connection, source_roots, label_root, policy)
+    check_sources_for(&connection, source_roots, label_root, policy)
 }
 
+/// Check Rust source roots.
 pub fn check_sources(
     connection: &rusqlite::Connection,
     source_roots: &[PathBuf],
+    label_root: &Path,
+    policy: &Policy,
+) -> Result<Report, Error> {
+    let source_roots = source_roots
+        .iter()
+        .map(|root| (root.clone(), Target::Rust))
+        .collect::<Vec<_>>();
+    check_sources_for(connection, &source_roots, label_root, policy)
+}
+
+/// Check source roots, each finding its companion SQL by that root's target.
+pub fn check_sources_for(
+    connection: &rusqlite::Connection,
+    source_roots: &[(PathBuf, Target)],
     label_root: &Path,
     policy: &Policy,
 ) -> Result<Report, Error> {
@@ -844,8 +860,8 @@ pub fn check_sources(
     let mut statements = Vec::new();
     let mut seen = BTreeSet::new();
     let mut seen_files = BTreeSet::new();
-    for root in source_roots {
-        for file in crate::discover_sql_files(root)? {
+    for (root, target) in source_roots {
+        for file in crate::discover_sql_files_for(root, *target)? {
             if !seen_files.insert(file.path.clone()) {
                 continue;
             }

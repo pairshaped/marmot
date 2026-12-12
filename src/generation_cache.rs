@@ -71,7 +71,7 @@ impl Cache {
             input.file(&file.path)?;
             input.add(
                 file.path
-                    .with_extension("rs")
+                    .with_extension(marmot::companion_extension(target.config.target))
                     .as_os_str()
                     .as_encoded_bytes(),
             );
