@@ -1007,7 +1007,8 @@ fn render_execute(
         "pub fn {name}({connection_param}{params}) -> Result<usize> {{\n\
              {connection_binding}\
              {sql_selection}\
-             conn.execute({sql_expression}, {bindings})\n\
+             let mut stmt = conn.prepare_cached({sql_expression})?;\n\
+             stmt.execute({bindings})\n\
          }}\n",
         name = query.name,
         connection_param = render_connection_param(query),
@@ -1587,7 +1588,9 @@ mod tests {
         assert!(output.contains("const UPDATE_USER_FIELD_NAME_SQL"));
         assert!(output.contains("const UPDATE_USER_FIELD_ACTIVE_SQL"));
         assert!(output.contains("UpdateUserFieldColumn::Name => UPDATE_USER_FIELD_NAME_SQL"));
-        assert!(output.contains("conn.execute(sql, params![params.value, params.id])"));
+        assert!(output.contains("let mut stmt = conn.prepare_cached(sql)?;"));
+        assert!(output.contains("stmt.execute(params![params.value, params.id])"));
+        assert!(!output.contains("conn.execute("));
     }
 
     #[test]

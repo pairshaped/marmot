@@ -76,5 +76,6 @@ pub fn update_item(conn: impl MutationConnection, params: UpdateItemParams<'_>) 
         UpdateItemColumn::Name => UPDATE_ITEM_NAME_SQL,
         UpdateItemColumn::Note => UPDATE_ITEM_NOTE_SQL,
     };
-    conn.execute(sql, params![params.value, params.id])
+    let mut stmt = conn.prepare_cached(sql)?;
+    stmt.execute(params![params.value, params.id])
 }

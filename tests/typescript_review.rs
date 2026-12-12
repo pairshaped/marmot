@@ -320,3 +320,20 @@ fn value_set_names_that_derive_the_same_export_get_a_named_error() {
         "{error}"
     );
 }
+
+#[test]
+fn sum_over_a_column_typed_integer_is_a_plain_integer() {
+    let toml =
+        "[types.EventId]\nmodule = \"./ids.ts\"\nparse = \"eventId\"\ncolumns = [\"events.id\"]\n";
+    let (_dir, config, result) = generate(&[
+        (
+            "events.sql",
+            "-- func: id_total\n-- cardinality: one\nSELECT coalesce(sum(id), 0) AS total FROM events;\n",
+        ),
+        ("column_types.toml", toml),
+    ]);
+    result.unwrap();
+    let binding = read(config.source_root.join("events.generated.ts"));
+    assert!(binding.contains("decodeInteger"), "{binding}");
+    assert!(!binding.contains("decodeReal"), "{binding}");
+}

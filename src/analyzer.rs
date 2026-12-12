@@ -3840,9 +3840,15 @@ fn infer_expression_tokens(
             inferred_nullable: Some(false),
             nullable_override: None,
         }),
-        "sum" | "avg" => Some(ExpressionInference {
+        "sum" => infer_sum_expression(tokens, context),
+        "avg" => Some(ExpressionInference {
             column_type: Some(ValueType::F64),
             inferred_nullable: Some(true),
+            nullable_override: None,
+        }),
+        "total" => Some(ExpressionInference {
+            column_type: Some(ValueType::F64),
+            inferred_nullable: Some(false),
             nullable_override: None,
         }),
         "max" | "min" => infer_min_max_expression(tokens, context),
@@ -3930,6 +3936,36 @@ fn common_numeric_type(left: ValueType, right: ValueType) -> Option<ValueType> {
         (ValueType::I64, ValueType::I64) => Some(ValueType::I64),
         _ => None,
     }
+}
+
+/// SUM over integers is an integer, and over anything else a real. It is NULL
+/// when no row has a value. A column type sums as its storage, since a sum of
+/// branded values is not itself one of them.
+fn infer_sum_expression(
+    tokens: &[Token],
+    context: &ExpressionContext<'_>,
+) -> Option<ExpressionInference> {
+    let (inside, _) = collect_balanced_parens(tokens, 1);
+    let args = split_top_level_commas(inside);
+    let [arg] = args.as_slice() else {
+        return None;
+    };
+    let arg = match arg.first() {
+        Some(token) if token_is_word(token, "DISTINCT") || token_is_word(token, "ALL") => &arg[1..],
+        _ => *arg,
+    };
+    let integer = infer_expression_tokens(arg, context)
+        .and_then(|inference| inference.column_type)
+        .is_some_and(|column_type| column_type.storage() == &ValueType::I64);
+    Some(ExpressionInference {
+        column_type: Some(if integer {
+            ValueType::I64
+        } else {
+            ValueType::F64
+        }),
+        inferred_nullable: Some(true),
+        nullable_override: None,
+    })
 }
 
 fn infer_coalesce_expression(
@@ -10781,6 +10817,77 @@ mod tests {
     }
 
     #[test]
+    fn sum_of_integers_is_integer_and_total_and_avg_are_real() {
+        let dir = tempdir().unwrap();
+        let database = dir.path().join("app.sqlite3");
+        let conn = Connection::open(&database).unwrap();
+        conn.execute_batch(
+            "
+            create table payments (
+                id integer primary key,
+                amount real not null,
+                quantity integer not null
+            );
+            ",
+        )
+        .unwrap();
+        drop(conn);
+
+        let source_root = dir.path().join("src");
+        let module_dir = source_root.join("payments");
+        fs::create_dir_all(&module_dir).unwrap();
+        write_sql_file(
+            &module_dir,
+            "sum_payments.sql",
+            "
+            select sum(quantity) as int_sum,
+                   sum(distinct quantity) as distinct_int_sum,
+                   coalesce(sum(id), 0) as coalesced_int_sum,
+                   sum(amount) as real_sum,
+                   coalesce(sum(amount), 0) as coalesced_real_sum,
+                   total(quantity) as int_total,
+                   avg(quantity) as int_avg
+            from payments
+            ",
+        );
+
+        let project = analyze_project(&Config {
+            database,
+            source_root,
+            output: dir.path().join("generated"),
+            target: Target::Rust,
+            check: false,
+            temporal: Default::default(),
+        })
+        .unwrap();
+
+        let facts = project.queries[0]
+            .columns
+            .iter()
+            .map(|column| {
+                (
+                    column.field_name.as_str(),
+                    column.column_type.clone(),
+                    column.nullable,
+                )
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            facts,
+            [
+                ("int_sum", ValueType::I64, true),
+                ("distinct_int_sum", ValueType::I64, true),
+                ("coalesced_int_sum", ValueType::I64, false),
+                ("real_sum", ValueType::F64, true),
+                ("coalesced_real_sum", ValueType::F64, false),
+                ("int_total", ValueType::F64, false),
+                ("int_avg", ValueType::F64, true),
+            ]
+        );
+    }
+
+    #[test]
     fn avg_min_and_max_return_aggregate_result_types() {
         let dir = tempdir().unwrap();
         let database = dir.path().join("app.sqlite3");
@@ -11661,7 +11768,7 @@ mod tests {
                 Column {
                     name: "total".to_string(),
                     field_name: "total".to_string(),
-                    column_type: ValueType::F64,
+                    column_type: ValueType::I64,
                     nullable: true,
                 },
             ]
@@ -11721,7 +11828,7 @@ mod tests {
                 Column {
                     name: "total".to_string(),
                     field_name: "total".to_string(),
-                    column_type: ValueType::F64,
+                    column_type: ValueType::I64,
                     nullable: true,
                 },
             ]
@@ -11790,7 +11897,7 @@ mod tests {
                 Column {
                     name: "total".to_string(),
                     field_name: "total".to_string(),
-                    column_type: ValueType::F64,
+                    column_type: ValueType::I64,
                     nullable: true,
                 },
             ]
