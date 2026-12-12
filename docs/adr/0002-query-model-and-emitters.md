@@ -8,7 +8,7 @@ Accepted
 
 Marmot's useful core is not the text it emits. The useful core is the query model built from SQLite schema metadata, query preparation, result columns, parameter discovery, nullability, and Marmot directives.
 
-The Rust project should preserve that split:
+Marmot preserves that split:
 
 ```text
 SQL files + SQLite schema
@@ -16,11 +16,11 @@ SQL files + SQLite schema
         v
 Query model
         |
-        +-- Rust emitter
-        +-- Gleam emitter
+        +-- Rust emitter (rusqlite, ADR 0004)
+        +-- TypeScript emitter (structural connection, ADR 0011)
 ```
 
-The first practical emitter is Rust using `rusqlite`. A Gleam emitter remains a design goal so this project can eventually replace or share behavior with the current Gleam Marmot implementation.
+Further emitters, such as Gleam, consume the same model.
 
 SQLx's SQLite implementation is useful reference material for the analyzer. Its SQLite driver already handles statement description, declared type mapping, nullable column metadata, and `EXPLAIN`-based fallback inference. SQLx is licensed `MIT OR Apache-2.0`, so code can be studied and adapted when that is the clearest path.
 
@@ -56,7 +56,7 @@ Language-specific concepts belong in emitters.
 
 ## Consequences
 
-Rust can be the first usable target without baking Rust assumptions into the analyzer.
+Each target is an emitter over the same model, so adding one does not bake its language's assumptions into the analyzer. Names that one language reserves, such as Rust keywords, are handled by that language's emitter.
 
 Gleam output can reuse the same query facts later.
 

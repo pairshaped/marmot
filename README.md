@@ -1,27 +1,30 @@
 # Marmot
 
-Marmot analyzes SQL against SQLite and generates typed Rust database code. It
-also owns the migration, seed, reset, schema-dump, and declarative-view tooling
-used by repository applications.
+Marmot analyzes SQL against SQLite and generates typed database code for Rust
+(on `rusqlite`) and TypeScript (on any connection with `values` and `run`, such
+as `bun:sqlite`). It also owns the migration, seed, reset, schema-dump, and
+declarative-view tooling used by repository applications.
 
-The [architecture decision index](docs/adr/README.md) governs its design. The
+The [architecture decision index](docs/adr/README.md) governs its design.
+[`bench/`](bench/README.md) compares generated Rust and TypeScript with
+hand-written `rusqlite` and `bun:sqlite` on the same workload. The
 [Rust SQLite benchmark](docs/evidence/rusqlite-benchmark.md) is dated supporting
 evidence, not a current performance guarantee.
 
-The goal is to keep Marmot's source layout:
+SQL lives beside the module that owns it, and Marmot generates direct database
+code from those colocated files. A Rust project pairs `items.sql` with
+`items.rs`; a TypeScript project pairs it with `items.ts`:
 
 ```text
-src/items.rs
-src/items.sql
-src/registrations/index.rs
-src/registrations/index.sql
-src/orders.rs
-src/orders.sql
+src/items.rs                      src/items.ts
+src/items.sql                     src/items.sql
+src/registrations/index.rs        src/registrations/index.ts
+src/registrations/index.sql       src/registrations/index.sql
 ```
 
-and generate direct database code from those colocated SQL files.
-
-The first target is Rust + `rusqlite`. The useful end state is a shared analyzer with multiple emitters:
+One analyzer builds a language-neutral query model, and each target is an
+emitter over it. `target` in `marmot.toml` (or `--target`) picks the emitter,
+and defaults to Rust:
 
 ```text
 SQL files + SQLite schema
@@ -30,32 +33,37 @@ SQL files + SQLite schema
 query model
         |
         +-- Rust / rusqlite
-        +-- Gleam / sqlight
+        +-- TypeScript / structural connection
 ```
+
+See [TypeScript target](#typescript-target) for what that target generates and
+what it does not support yet.
 
 ## Public boundary
 
 Marmot's supported boundary is the CLI plus the public modules and re-exports
 in `src/lib.rs`. Applications provide SQL files, SQLite schema, and
-`marmot.toml`; generated Rust and schema dumps are derived output.
+`marmot.toml`; generated code and schema dumps are derived output.
 
 Marmot:
 
-- finds module companion SQL files like `src/items.rs` plus `src/items.sql`
+- finds module companion SQL files like `src/items.sql` beside `src/items.rs`
+  (Rust) or `src/items.ts` (TypeScript)
 - supports multiple `-- func:` blocks per companion SQL file
 - derives generated function names from `-- func:` blocks
 - derives generated module paths from the companion SQL path
 - extracts named parameters like `@org_id`
 - prepares each statement with SQLite and records result columns
 - infers common parameter and result types from schema metadata, expressions, casts, joins, returning clauses, and insert/update positions
-- emits typed direct `rusqlite` functions using `prepare_cached` (see
-  [Statement cache size](#statement-cache-size))
+- emits typed direct `rusqlite` functions using `prepare_cached` for Rust (see
+  [Statement cache size](#statement-cache-size)), and typed functions over a
+  structural `ReadConnection` or `MutationConnection` for TypeScript
 - requires immutable connections for reads and stronger mutation-capable connections for writes
-- lowers source-level SQL parameters to dense positional binds in generated Rust
+- lowers source-level SQL parameters to dense positional binds in generated code
 - runs forward-only SQL migrations, seed files, and database resets through `marmot::migrations`, `marmot::seeds`, and `marmot::reset`, with bounded planner-statistics optimization after schema-changing workflows
 - owns declarative SQLite views under `src/db_views` and reconciles them after migrations
 - supports named database references for multi-database projects
-- can enforce configured temporal suffixes and generate checked Rust date/datetime boundary types for those columns
+- can enforce configured temporal suffixes and generate checked date/datetime boundary types for those columns, in Rust or TypeScript
 
 Unsupported SQL shapes fail analysis rather than silently generating an
 untyped runtime fallback.
