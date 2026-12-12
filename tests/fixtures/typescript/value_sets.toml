@@ -1,0 +1,3 @@
+[sets.ItemStatus]
+values = ["draft", "published"]
+columns = ["items.status"]

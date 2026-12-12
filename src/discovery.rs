@@ -1,10 +1,17 @@
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
+use crate::config::Target;
 use crate::error::{Error, Result};
 use crate::model::SqlFile;
 
 pub fn discover_sql_files(source_root: &Path) -> Result<Vec<SqlFile>> {
+    discover_sql_files_for(source_root, Target::Rust)
+}
+
+/// Companion SQL files for a target: `NAME.sql` belongs to a module `NAME.rs`
+/// for Rust and `NAME.ts` for TypeScript.
+pub fn discover_sql_files_for(source_root: &Path, target: Target) -> Result<Vec<SqlFile>> {
     let mut files = Vec::new();
 
     for entry in WalkDir::new(source_root)
@@ -39,7 +46,7 @@ pub fn discover_sql_files(source_root: &Path) -> Result<Vec<SqlFile>> {
                 path: path.to_path_buf(),
             });
         }
-        let Some(module_name) = companion_module_name(source_root, path, stem)? else {
+        let Some(module_name) = companion_module_name(source_root, path, stem, target)? else {
             continue;
         };
 
@@ -52,7 +59,12 @@ pub fn discover_sql_files(source_root: &Path) -> Result<Vec<SqlFile>> {
     Ok(files)
 }
 
-fn companion_module_name(source_root: &Path, path: &Path, stem: &str) -> Result<Option<String>> {
+fn companion_module_name(
+    source_root: &Path,
+    path: &Path,
+    stem: &str,
+    target: Target,
+) -> Result<Option<String>> {
     if stem == "mod" {
         return Err(Error::ModSqlFile {
             path: path.to_path_buf(),
@@ -62,8 +74,12 @@ fn companion_module_name(source_root: &Path, path: &Path, stem: &str) -> Result<
     let Some(parent) = path.parent() else {
         return Ok(None);
     };
-    let rust_module = parent.join(format!("{stem}.rs"));
-    if rust_module.exists() {
+    let extension = match target {
+        Target::Rust => "rs",
+        Target::TypeScript => "ts",
+    };
+    let companion = parent.join(format!("{stem}.{extension}"));
+    if companion.exists() {
         let Some(module_name) = generated_module_name(source_root, path) else {
             return Ok(None);
         };

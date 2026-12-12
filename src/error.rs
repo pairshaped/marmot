@@ -8,6 +8,17 @@ pub enum Error {
     InvalidValueSet {
         reason: String,
     },
+    InvalidColumnType {
+        reason: String,
+    },
+    UnsupportedForTypeScript {
+        directive: String,
+        query: String,
+        path: PathBuf,
+    },
+    InvalidTypeScript {
+        reason: String,
+    },
     ReadFile {
         path: PathBuf,
         source: std::io::Error,
@@ -324,6 +335,19 @@ impl std::fmt::Display for Error {
                 "queries use temporal types; configure [tools.marmot.temporal].module with the absolute path of the temporal module"
             ),
             Self::InvalidValueSet { reason } => write!(f, "invalid value set: {reason}"),
+            Self::InvalidColumnType { reason } => write!(f, "invalid column type: {reason}"),
+            Self::UnsupportedForTypeScript {
+                directive,
+                query,
+                path,
+            } => write!(
+                f,
+                "the TypeScript target does not support {directive} (query {query} in {}); use the Rust target or remove it",
+                path.display()
+            ),
+            Self::InvalidTypeScript { reason } => {
+                write!(f, "cannot generate TypeScript: {reason}")
+            }
             Self::InvalidTemporalConfig { reason } => {
                 write!(f, "invalid [tools.marmot.temporal] configuration: {reason}")
             }

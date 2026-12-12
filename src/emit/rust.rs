@@ -9,6 +9,7 @@ use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::model::{
     ConnectionAccess, Parameter, Project, Query, ReturnType, ScalarCardinality, ValueType,
+    rust_identifier,
 };
 use crate::sqlite::tokenize::{Token, tokenize_spans};
 
@@ -52,7 +53,7 @@ pub(super) fn render_project(
             render_scoped_ids(config, project, public_bindings.is_some(), statement_labels),
         );
     }
-    let value_sets = crate::value_sets::load(&config.source_root)?;
+    let value_sets = crate::value_sets::load(&config.source_root, config.target)?;
     value_sets.validate_rust_bindings(project)?;
     if !value_sets.owned.is_empty() {
         desired.insert(
@@ -566,7 +567,7 @@ fn temporal_error(value: &str, expected: &'static str) -> TemporalParseError {
 "#
 }
 
-fn sql_file_name(query: &Query) -> String {
+pub(super) fn sql_file_name(query: &Query) -> String {
     query
         .source_path
         .file_name()
@@ -635,7 +636,10 @@ fn query_uses_temporal(query: &Query) -> bool {
 }
 
 fn value_type_is_temporal(value_type: &ValueType) -> bool {
-    matches!(value_type, ValueType::DbDate | ValueType::DbDateTime)
+    matches!(
+        value_type.storage(),
+        ValueType::DbDate | ValueType::DbDateTime
+    )
 }
 
 fn validate_generated_names(queries: &[&Query]) -> Result<()> {
@@ -864,7 +868,7 @@ fn render_query_sql(
 /// The comment SQLite returns from `sqlite3_sql`, so a statement names its own
 /// companion file and function. The path is the SQL file's path as the Marmot
 /// config sees it, and the function is the `-- func:` name.
-fn statement_label(query: &Query, enabled: bool) -> String {
+pub(super) fn statement_label(query: &Query, enabled: bool) -> String {
     if !enabled {
         return String::new();
     }
@@ -907,7 +911,13 @@ fn render_select(
     let fields = query
         .columns
         .iter()
-        .map(|column| format!("    pub {}: {},\n", column.field_name, column.rust_type()))
+        .map(|column| {
+            format!(
+                "    pub {}: {},\n",
+                rust_identifier(&column.field_name),
+                column.rust_type()
+            )
+        })
         .collect::<String>();
     let params = render_params(query);
     let bindings = render_bindings(query, lowered);
@@ -917,7 +927,10 @@ fn render_select(
         .enumerate()
         .map(|(index, column)| {
             let get = render_row_get(column, index);
-            format!("            {}: {get},\n", column.field_name)
+            format!(
+                "            {}: {get},\n",
+                rust_identifier(&column.field_name)
+            )
         })
         .collect::<String>();
 
@@ -1036,7 +1049,7 @@ fn render_connection_binding(query: &Query) -> String {
         if matches!(parameter.column_type, ValueType::ScopedId(_)) {
             binding.push_str(&format!(
                 "params.{}.check_connection(conn)?;\n             ",
-                parameter.name
+                rust_identifier(&parameter.name)
             ));
         }
     }
@@ -1051,7 +1064,7 @@ fn render_row_get_result(column: &crate::model::Column, index: usize) -> String 
     if value_type_is_temporal(&column.column_type) {
         format!(
             "temporal::with_field(row.get({index}), {:?}, {index})",
-            column.field_name
+            rust_identifier(&column.field_name)
         )
     } else {
         format!("row.get({index})")
@@ -1066,7 +1079,13 @@ fn render_params(query: &Query) -> String {
     query
         .parameters
         .iter()
-        .map(|param| format!(", {}: {}", param.name, param.rust_argument_type()))
+        .map(|param| {
+            format!(
+                ", {}: {}",
+                rust_identifier(&param.name),
+                param.rust_argument_type()
+            )
+        })
         .collect()
 }
 
@@ -1087,7 +1106,7 @@ fn render_parameter_struct(query: &Query) -> String {
         .map(|param| {
             format!(
                 "    pub {}: {},\n",
-                param.name,
+                rust_identifier(&param.name),
                 parameter_struct_field_type(param)
             )
         })
@@ -1176,12 +1195,12 @@ fn render_bindings(query: &Query, lowered: &LoweredSqlParameters<'_>) -> String 
 }
 
 #[derive(Debug)]
-struct LoweredSqlParameters<'a> {
-    sql: String,
-    bindings: Vec<&'a Parameter>,
+pub(super) struct LoweredSqlParameters<'a> {
+    pub(super) sql: String,
+    pub(super) bindings: Vec<&'a Parameter>,
 }
 
-fn lower_sql_parameters(query: &Query) -> LoweredSqlParameters<'_> {
+pub(super) fn lower_sql_parameters(query: &Query) -> LoweredSqlParameters<'_> {
     lower_sql_parameters_for(query, &query.sql)
 }
 
@@ -1293,8 +1312,8 @@ fn parameter_for_slot<'a>(
 
 fn param_binding_expr(param: &crate::model::Parameter, owner: Option<&str>) -> String {
     let name = owner
-        .map(|owner| format!("{owner}.{}", param.name))
-        .unwrap_or_else(|| param.name.clone());
+        .map(|owner| format!("{owner}.{}", rust_identifier(&param.name)))
+        .unwrap_or_else(|| rust_identifier(&param.name));
     if param.nullable {
         if matches!(
             param.column_type,
@@ -1358,7 +1377,13 @@ fn render_scoped_gate(
         let fields = query
             .columns
             .iter()
-            .map(|column| format!("pub {}: {},\n", column.field_name, column.rust_type()))
+            .map(|column| {
+                format!(
+                    "pub {}: {},\n",
+                    rust_identifier(&column.field_name),
+                    column.rust_type()
+                )
+            })
             .collect::<String>();
         let mapping = query
             .columns
@@ -1370,7 +1395,7 @@ fn render_scoped_gate(
                 } else {
                     render_row_get(column, index)
                 };
-                format!("{}: {get},\n", column.field_name)
+                format!("{}: {get},\n", rust_identifier(&column.field_name))
             })
             .collect::<String>();
         (

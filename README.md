@@ -678,6 +678,124 @@ analysis, that run publishes no receipt for its old bindings; the next run
 regenerates. `analyzer::analyze_project_snapshot` returns the analyzed project and
 its schema identity for callers that need this guarantee.
 
+## TypeScript target
+
+`--target typescript` (or `target = "typescript"` under `[tools.marmot]`) generates
+TypeScript instead of Rust, from the same SQL files and schema. The flag wins
+over the config key; Rust is the default. The design is
+[ADR 0011](docs/adr/0011-typescript-output-target.md).
+
+A `NAME.sql` file belongs to a companion `NAME.ts` module (the TypeScript
+counterpart of `NAME.rs`). Marmot writes `NAME.generated.ts` beside it. The
+shared output folder holds `marmot.ts` (the connection interfaces, decode
+helpers and `MarmotDecodeError`), plus `value_sets.ts` and `temporal.ts` when
+the owner uses them. Imports are relative and end in `.ts`. Nothing needs an
+owner declaration, so `--check` reports only missing, stale and orphaned files.
+Generated code uses no `any`, assertions, non-null assertions or suppression
+comments, and is already formatted (two spaces, double quotes, semicolons).
+
+```ts
+import { findItem, createItem } from "./items.generated.ts";
+
+const rows = findItem(db, { id: 1 }); // FindItemRow[]
+const ids = createItem(db, { name: "Stone", note: null }); // number[]
+```
+
+Connections are structural. A read-only query takes a `ReadConnection`, anything
+SQLite reports as a write takes a `MutationConnection`, and a handle that has
+only `values` cannot run generated write SQL:
+
+```ts
+interface ReadConnection {
+  values(sql: string, ...params: SqlValue[]): unknown[][];
+}
+interface MutationConnection extends ReadConnection {
+  run(sql: string, ...params: SqlValue[]): number; // changed rows
+}
+```
+
+A `bun:sqlite` adapter is `{ values: (sql, ...p) => db.query(sql).values(...p),
+run: (sql, ...p) => db.query(sql).run(...p).changes }`. Bun's `db.query` caches
+compiled statements by SQL text but keeps only 20 and evicts the oldest. An
+application whose requests cycle through more than 20 generated statements
+evicts each one before it is reused, which is slower than no cache. Raise
+`Database.MAX_QUERY_CACHE_SIZE` (256 works well in the
+[Bun benchmark](https://github.com/pairshaped/gleam_sqlite_benchmarks)), as the
+[Statement cache size](#statement-cache-size) section advises for Rust.
+
+SQL is lowered to the same dense `?1, ?2` placeholders as Rust, and parameters
+bind in slot order. A query with parameters takes one `params` object with
+readonly fields named like the SQL parameters; a query without them takes only
+the connection. Functions are camelCase (`find_item` becomes `findItem`); a query
+whose function name would be a JavaScript reserved word (`delete`, `new`) is refused,
+so rename it. Row and parameter fields keep the plain SQL-derived name (`type`,
+not Rust's `type_`).
+
+Rows decode by position, and every column is checked first:
+
+| SQLite type | TypeScript | Check |
+| --- | --- | --- |
+| integer | `number` | a safe integer |
+| real | `number` | a finite number |
+| boolean | `boolean` | stored as 0 or 1 |
+| text | `string` | a string |
+| blob | `Uint8Array` | a byte array |
+| other | `SqlValue` | any SQLite value |
+| date, datetime (strict temporal) | `DbDate`, `DbDateTime` | the configured text format |
+| value set | a string-literal union | one of the declared values |
+
+A nullable column adds `| null`. A value that fails its check throws
+`MarmotDecodeError` naming the query, the column and the value. Single-column
+queries return a list of values; `-- cardinality: one` emits `nameOne`, which
+throws `MarmotNoRowError` when there is no row, and `both` emits both. A
+statement without result columns returns the changed-row count.
+
+Temporal types come from a generated `temporal.ts` in the shared output folder
+(the Rust `module` and `output` settings do not apply). It also exports
+`parseDbDate` and `parseDbDateTime`, which return `{ ok, value | error }`.
+
+Value sets use `value_sets.toml` as for Rust, and generate `value_sets.ts`. The
+Rust-only `module`, `rust_attributes` and `rust` settings are not read, and a
+set imported from another owner is refused.
+
+### Column types
+
+`column_types.toml` in the source root gives columns application types the
+schema cannot state, such as branded ids:
+
+```toml
+[types.ClubId]
+module = "@clubskip/base"
+parse = "clubId"
+columns = ["clubs.id", "profiles.club_id"]
+```
+
+The decoder checks the storage type, then calls `parse(value)`, which must
+return `{ ok: true, value }` or `{ ok: false, error }`; a failure throws
+`MarmotDecodeError`. Parameters take the application type directly. The `module` is
+written into the imports as declared, so use a package specifier or a path that
+resolves from every generated file. Unknown columns,
+duplicate bindings, a column with both a value set and a column type, and
+malformed entries fail generation. The file is ignored on the Rust target. The
+type follows direct column references (joins, aliases, `RETURNING`, comparisons,
+`max`, `coalesce`). Arithmetic on the column, such as `club_id + 1`, is typed
+`SqlValue`, and a parameter compared with a view column keeps the storage type.
+
+### Not yet supported
+
+Prepared mutation batches (`-- batch`), column substitution (`-- columns:`) and
+scoped IDs (`-- produces:`, `-- consumes:`) fail generation naming the directive
+and query. Rust-only settings (`serialize_modules`, `public_bindings`,
+`no_debug_bindings`) are ignored. `inspect`-style commands that find SQL files
+through Rust companions (`query-plans`) still look for `NAME.rs`.
+
+### Tests
+
+The TypeScript tests compare generated output with golden files and run the
+generated bindings under Bun against a real SQLite file. They need `bun` on the
+path and fail without it. Set `MARMOT_SKIP_BUN=1` to skip the Bun run on a
+machine that has none.
+
 ## Column value sets
 
 Put `value_sets.toml` in a generator owner's `source_root` to bind a closed Rust

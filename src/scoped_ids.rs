@@ -220,9 +220,7 @@ impl Registry {
             let parameter = query
                 .parameters
                 .iter_mut()
-                .find(|parameter| {
-                    parameter.name == crate::model::sanitize_identifier(&binding.name)
-                })
+                .find(|parameter| parameter.name == crate::model::clean_identifier(&binding.name))
                 .ok_or_else(|| {
                     invalid(format!(
                         "{}: unknown scoped parameter {}",

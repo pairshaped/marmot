@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Target {
     Rust,
+    #[value(name = "typescript")]
+    TypeScript,
 }
 
 #[derive(Debug, Clone)]
@@ -19,6 +21,8 @@ pub struct Config {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileConfig {
+    /// The output language. `--target` overrides it; Rust is the default.
+    pub target: Option<Target>,
     pub database: Option<PathBuf>,
     pub source_root: Option<PathBuf>,
     pub view_source_root: Option<PathBuf>,
@@ -130,6 +134,9 @@ pub enum ConfigError {
     #[error("malformed [tools.marmot.databases] entry")]
     MalformedDatabaseReference,
 
+    #[error("unknown target {0}; expected \"rust\" or \"typescript\"")]
+    UnknownTarget(String),
+
     #[error("unknown temporal datetime_storage {0}")]
     UnknownTemporalDateTimeStorage(String),
 
@@ -168,6 +175,7 @@ impl FileConfig {
         let marmot = parsed.get("tools").and_then(|tools| tools.get("marmot"));
 
         Ok(Self {
+            target: toml_target(marmot)?,
             database: toml_path(marmot, "database"),
             source_root: toml_path(marmot, "source_root"),
             view_source_root: toml_path(marmot, "view_source_root"),
@@ -245,6 +253,18 @@ fn binding_lists(
         bindings.insert(module.clone(), names);
     }
     Ok(Some(bindings))
+}
+
+fn toml_target(marmot: Option<&toml::Value>) -> Result<Option<Target>, ConfigError> {
+    let Some(value) = marmot.and_then(|table| table.get("target")) else {
+        return Ok(None);
+    };
+    match value.as_str() {
+        Some("rust") => Ok(Some(Target::Rust)),
+        Some("typescript") => Ok(Some(Target::TypeScript)),
+        Some(other) => Err(ConfigError::UnknownTarget(other.to_string())),
+        None => Err(ConfigError::UnknownTarget(value.to_string())),
+    }
 }
 
 fn toml_path(table: Option<&toml::Value>, key: &str) -> Option<PathBuf> {

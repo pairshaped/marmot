@@ -12,6 +12,7 @@ use crate::model::Project;
 use crate::publication::Changes;
 
 const ADJACENT_SUFFIX: &str = ".generated.rs";
+const TYPESCRIPT_ADJACENT_SUFFIX: &str = ".generated.ts";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Problem {
@@ -153,7 +154,13 @@ pub(crate) fn problems(
     changes: &Changes,
     desired: &BTreeSet<PathBuf>,
 ) -> Result<Vec<Problem>> {
-    let declarations = scan_declarations(&config.source_root)?;
+    // TypeScript needs no owner declaration: an import is the declaration.
+    let typescript = config.target == crate::config::Target::TypeScript;
+    let declarations = if typescript {
+        Vec::new()
+    } else {
+        scan_declarations(&config.source_root)?
+    };
     let mut by_target: BTreeMap<PathBuf, Vec<&Declaration>> = BTreeMap::new();
     for declaration in &declarations {
         by_target
@@ -164,7 +171,7 @@ pub(crate) fn problems(
 
     let mut problems = Vec::new();
     let mut claimed = BTreeSet::new();
-    for query in &project.queries {
+    for query in project.queries.iter().filter(|_| !typescript) {
         let generated = query.source_path.with_extension("generated.rs");
         if !claimed.insert(normalize(&generated)) {
             continue;
@@ -208,7 +215,7 @@ pub(crate) fn problems(
 
     let mut orphans = BTreeSet::new();
     for path in &changes.removals {
-        if is_adjacent(path) {
+        if is_adjacent(path, typescript) {
             orphans.insert(path.clone());
         }
     }
@@ -241,9 +248,14 @@ pub(crate) fn problems(
     Ok(problems)
 }
 
-fn is_adjacent(path: &Path) -> bool {
+fn is_adjacent(path: &Path, typescript: bool) -> bool {
+    let suffix = if typescript {
+        TYPESCRIPT_ADJACENT_SUFFIX
+    } else {
+        ADJACENT_SUFFIX
+    };
     path.file_name()
-        .is_some_and(|name| name.to_string_lossy().ends_with(ADJACENT_SUFFIX))
+        .is_some_and(|name| name.to_string_lossy().ends_with(suffix))
 }
 
 fn scan_declarations(source_root: &Path) -> Result<Vec<Declaration>> {
@@ -259,7 +271,7 @@ fn scan_declarations(source_root: &Path) -> Result<Vec<Declaration>> {
         let path = entry.path();
         if !entry.file_type().is_file()
             || path.extension().is_none_or(|extension| extension != "rs")
-            || is_adjacent(path)
+            || is_adjacent(path, false)
         {
             continue;
         }

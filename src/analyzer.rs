@@ -7,11 +7,11 @@ use heck::{ToPascalCase, ToSnakeCase};
 use rusqlite::Connection;
 
 use crate::config::{Config, TemporalConfig};
-use crate::discovery::discover_sql_files;
+use crate::discovery::discover_sql_files_for;
 use crate::error::{Error, Result};
 use crate::model::{
     Column, ColumnChoice, ColumnSubstitution, ConnectionAccess, Parameter, Project, Query,
-    ReturnType, ValueType, sanitize_identifier,
+    ReturnType, ValueType, clean_identifier, rust_identifier,
 };
 use crate::sql_text::validate_sql;
 use crate::sqlite::blocks::parse_sql_blocks;
@@ -73,7 +73,7 @@ pub fn analyze_project_snapshot(
     let schema_fingerprint =
         crate::schema::fingerprint(conn).map_err(|source| Error::InspectDatabase { source })?;
     let mut schema = load_schema(conn, &config.temporal)?;
-    for set in crate::value_sets::load(&config.source_root)?.sets {
+    for set in crate::value_sets::load(&config.source_root, config.target)?.sets {
         for (table, column) in &set.columns {
             let target = schema
                 .tables
@@ -96,8 +96,16 @@ pub fn analyze_project_snapshot(
         }
     }
     value_sets::annotate_views(conn, &mut schema, &config.database)?;
-    let scoped_registry = crate::scoped_ids::load(&config.source_root)?;
-    let files = discover_sql_files(&config.source_root)?;
+    if config.target == crate::config::Target::TypeScript {
+        apply_column_types(&mut schema, &config.source_root)?;
+    }
+    // Scoped IDs are Rust-only; the TypeScript target refuses their directives below.
+    let scoped_registry = if config.target == crate::config::Target::TypeScript {
+        crate::scoped_ids::Registry::default()
+    } else {
+        crate::scoped_ids::load(&config.source_root)?
+    };
+    let files = discover_sql_files_for(&config.source_root, config.target)?;
     let mut queries = Vec::new();
 
     for file in files {
@@ -111,6 +119,22 @@ pub fn analyze_project_snapshot(
         })?;
 
         for block in blocks {
+            if config.target == crate::config::Target::TypeScript {
+                let directive = if block.scope.produces.is_some() {
+                    Some("`-- produces:` (scoped IDs)")
+                } else if !block.scope.consumes.is_empty() {
+                    Some("`-- consumes:` (scoped IDs)")
+                } else {
+                    None
+                };
+                if let Some(directive) = directive {
+                    return Err(Error::UnsupportedForTypeScript {
+                        directive: directive.to_string(),
+                        query: block.function_name.clone(),
+                        path: file.path.clone(),
+                    });
+                }
+            }
             let variants = analyze_column_variants(
                 conn,
                 &schema,
@@ -630,6 +654,41 @@ struct SchemaColumn {
     primary_key: bool,
     rowid_alias: bool,
     ordinal: i64,
+}
+
+/// Bind each declared column type to its table columns. A column keeps one
+/// application type; a value set on the same column is a conflict.
+fn apply_column_types(schema: &mut Schema, source_root: &Path) -> Result<()> {
+    for declared in crate::column_types::load(source_root)?.types {
+        for (table, column) in &declared.columns {
+            let target = schema
+                .tables
+                .get_mut(table)
+                .and_then(|columns| columns.get_mut(column))
+                .ok_or_else(|| {
+                    crate::column_types::invalid(format!(
+                        "{}: type {} references unknown column {table}.{column}",
+                        declared.declaration_path.display(),
+                        declared.name
+                    ))
+                })?;
+            if let ValueType::ValueSet(set) = &target.column_type {
+                return Err(crate::column_types::invalid(format!(
+                    "{}: {table}.{column} has value set {} and column type {}; a column takes one",
+                    declared.declaration_path.display(),
+                    set.name,
+                    declared.name
+                )));
+            }
+            target.column_type = ValueType::ColumnType(crate::model::ColumnTypeRef {
+                name: declared.name.clone(),
+                module: declared.module.clone(),
+                parse: declared.parse.clone(),
+                storage: Box::new(target.column_type.clone()),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn load_schema(conn: &Connection, temporal: &TemporalConfig) -> Result<Schema> {
@@ -1217,6 +1276,7 @@ fn declared_type_for_value_type(value_type: &ValueType) -> &'static str {
         ValueType::Bytes => "blob",
         ValueType::Value => "",
         ValueType::DbDate | ValueType::DbDateTime => "text",
+        ValueType::ColumnType(column_type) => declared_type_for_value_type(&column_type.storage),
     }
 }
 
@@ -1413,7 +1473,7 @@ fn add_named_parameter(
     inference: ParameterInference,
 ) -> String {
     let logical_name = raw_name.to_ascii_lowercase();
-    let name = sanitize_identifier(&raw_name.to_snake_case());
+    let name = clean_identifier(&raw_name.to_snake_case());
     let sql_name = sql_name.to_string();
     if let Some(param) = params
         .iter_mut()
@@ -1461,13 +1521,22 @@ fn parameter_matches_positional_index(param: &Parameter, number: &str) -> bool {
 }
 
 fn unique_parameter_name(base: &str, params: &[Parameter]) -> String {
-    if !params.iter().any(|param| param.name == base) {
+    // Names collide when any target would spell them alike, so `type` and
+    // `type_` stay distinct parameters only if Rust could tell them apart.
+    let taken = |candidate: &str| {
+        params
+            .iter()
+            .any(|param| rust_identifier(&param.name) == rust_identifier(candidate))
+    };
+    if !taken(base) {
         return base.to_string();
     }
 
+    // The suffix follows the Rust spelling, so Rust output keeps `type__2`.
+    let spelled = rust_identifier(base);
     for suffix in 2usize.. {
-        let candidate = format!("{base}_{suffix}");
-        if !params.iter().any(|param| param.name == candidate) {
+        let candidate = format!("{spelled}_{suffix}");
+        if !taken(&candidate) {
             return candidate;
         }
     }
@@ -1642,7 +1711,7 @@ fn validate_temporal_parameter_inferences(
 
     let mut temporal_types: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
     for (key, inference) in evidence {
-        let inferred_type: &'static str = match inference.column_type {
+        let inferred_type: &'static str = match inference.column_type.storage() {
             ValueType::DbDate => "DbDate",
             ValueType::DbDateTime => "DbDateTime",
             _ => continue,
@@ -2993,12 +3062,14 @@ fn result_columns(
             duplicate_names.insert(name.clone());
         }
 
-        let mut field_name = sanitize_identifier(&name);
+        let mut field_name = clean_identifier(&name);
         if field_name.is_empty() {
             field_name = format!("column_{index}");
         }
-        if !seen_field_names.insert(field_name.clone()) {
-            duplicate_field_names.insert(field_name.clone());
+        // Fields collide if Rust would spell them alike, on every target.
+        let spelled = rust_identifier(&field_name);
+        if !seen_field_names.insert(spelled.clone()) {
+            duplicate_field_names.insert(spelled);
         }
         let schema_column = metadata
             .get(index)
@@ -6631,7 +6702,7 @@ mod tests {
         assert_eq!(
             project.queries[0].parameters,
             [Parameter {
-                name: "type_".to_string(),
+                name: "type".to_string(),
                 sql_names: vec!["@type".to_string()],
                 column_type: ValueType::String,
                 nullable: false,
@@ -6679,7 +6750,7 @@ mod tests {
             project.queries[0].parameters,
             [
                 Parameter {
-                    name: "type_".to_string(),
+                    name: "type".to_string(),
                     sql_names: vec!["@type".to_string()],
                     column_type: ValueType::String,
                     nullable: false,

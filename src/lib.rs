@@ -1,6 +1,7 @@
 pub mod analyzer;
 pub mod builtin_themes;
 pub mod check;
+pub mod column_types;
 pub mod config;
 pub mod discovery;
 pub mod emit;
@@ -27,7 +28,7 @@ pub mod views;
 
 pub use analyzer::{analyze_project, analyze_project_with_sources};
 pub use config::{Config, FileConfig, Target};
-pub use discovery::discover_sql_files;
+pub use discovery::{discover_sql_files, discover_sql_files_for};
 pub use emit::{emit_project, emit_project_with_serialize_modules};
 pub use error::{Error, Result};
 pub use marmot_derive::FromSqlRow;

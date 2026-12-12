@@ -54,13 +54,20 @@ impl Cache {
         input.add(identity.as_bytes());
         input.add(format!("{target:?}{config:?}").as_bytes());
         input.optional_file(config_path)?;
-        for path in marmot::value_sets::input_paths(&target.config.source_root)? {
+        for path in
+            marmot::value_sets::input_paths(&target.config.source_root, target.config.target)?
+        {
+            input.optional_file(&path)?;
+        }
+        for path in marmot::column_types::input_paths(&target.config.source_root) {
             input.optional_file(&path)?;
         }
         for path in marmot::scoped_ids::input_paths(&target.config.source_root)? {
             input.optional_file(&path)?;
         }
-        for file in discovery::discover_sql_files(&target.config.source_root)? {
+        for file in
+            discovery::discover_sql_files_for(&target.config.source_root, target.config.target)?
+        {
             input.file(&file.path)?;
             input.add(
                 file.path

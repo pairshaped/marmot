@@ -1,0 +1,4 @@
+[types.ClubId]
+module = "@clubskip/base"
+parse = "clubId"
+columns = ["clubs.id", "items.club_id"]
