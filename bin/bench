@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# Runs the four sequential benchmark runners and checks that they agree.
+#
+#   bin/bench [rows]          check the generated code, build, run, compare
+#   GENERATE=1 bin/bench      regenerate the generated code instead of checking it
+#
+# See bench/README.md.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+bench="$root/bench"
+rows="${1:-1000}"
+
+if ! [[ "$rows" =~ ^[0-9]+$ ]] || [ "$rows" -lt 1 ]; then
+  echo "rows must be a positive integer" >&2
+  exit 2
+fi
+# Drop leading zeros so 01000 gets the same expected checks as 1000.
+rows=$((10#$rows))
+
+# The checksums every runner must print for the default row count. They match
+# the reference runners in pairshaped/gleam_sqlite_benchmarks (rust/ and bun/)
+# at 1,000 rows. Other row counts only compare the runners with each other.
+expected_check() {
+  case "$rows/$1" in
+    1000/seed_dummy_data) echo 100 ;;
+    1000/admin_item_edit) echo 2739500 ;;
+    1000/admin_item_update) echo 555000 ;;
+    *) echo "" ;;
+  esac
+}
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+echo "==> marmot generate ($([ "${GENERATE:-}" = 1 ] && echo regenerate || echo check))" >&2
+cargo build --quiet --manifest-path "$root/Cargo.toml" --bin marmot
+marmot="$root/target/debug/marmot"
+(cd "$bench" && bun --eval '
+import { Database } from "bun:sqlite";
+const db = new Database(process.argv[1], { create: true });
+db.run(await Bun.file("seed.sql").text());
+db.close();
+' "$work/analysis.db")
+generate_flags=()
+if [ "${GENERATE:-}" != 1 ]; then
+  generate_flags=(--check)
+fi
+for target in rust typescript; do
+  if ! (cd "$bench" && "$marmot" generate --target "$target" --database "$work/analysis.db" \
+    --source-root queries ${generate_flags[@]+"${generate_flags[@]}"}); then
+    echo "The $target bindings in bench/queries are stale or generation failed. Check the output above, then run GENERATE=1 bin/bench." >&2
+    exit 1
+  fi
+done
+
+echo "==> type check (TypeScript)" >&2
+(cd "$bench/bun" && bun install --frozen-lockfile --silent && node_modules/.bin/tsgo --noEmit -p tsconfig.json)
+
+echo "==> build (release)" >&2
+cargo build --release --quiet --manifest-path "$bench/rust/Cargo.toml"
+rust_target="$bench/rust/target/release"
+
+echo "==> run $rows rows" >&2
+cd "$work"
+{
+  "$rust_target/rusqlite" "$rows"
+  "$rust_target/marmot_rust" "$rows"
+  bun run "$bench/bun/bun_sqlite.ts" "$rows"
+  bun run "$bench/bun/marmot_ts.ts" "$rows"
+} | awk 'NR == 1 || $0 !~ /^case,/' | tee "$work/results.csv"
+
+echo >&2
+echo "==> compare checks" >&2
+status=0
+for name in seed_dummy_data admin_item_edit admin_item_update; do
+  expected="$(expected_check "$name")"
+  checks="$(awk -F, -v name="app_request/$name" 'index($1, name) { print $1 "=" $5 }' "$work/results.csv")"
+  runners="$(echo "$checks" | wc -l | tr -d ' ')"
+  distinct="$(echo "$checks" | cut -d= -f2 | sort -u)"
+  if [ "$runners" -ne 4 ]; then
+    echo "$name: expected 4 runners, got $runners" >&2
+    status=1
+  elif [ "$(echo "$distinct" | wc -l | tr -d ' ')" -ne 1 ]; then
+    echo "$name: runners disagree" >&2
+    echo "$checks" >&2
+    status=1
+  elif [ -n "$expected" ] && [ "$distinct" != "$expected" ]; then
+    echo "$name: runners print $distinct, reference prints $expected" >&2
+    status=1
+  else
+    echo "$name: all four print $distinct${expected:+ (matches the reference)}" >&2
+  fi
+done
+exit "$status"

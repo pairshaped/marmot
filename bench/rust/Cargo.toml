@@ -1,0 +1,12 @@
+[package]
+name = "marmot-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# A workspace of its own keeps this crate out of the main crate's build and tests.
+[workspace]
+
+[dependencies]
+marmot = { path = "../.." }
+rusqlite = { version = "0.39", features = ["bundled"] }

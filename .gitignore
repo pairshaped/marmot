@@ -1,1 +1,5 @@
 /target
+/bench/rust/target
+/bench/.local
+/bench/bun/*.sqlite3*
+/bench/bun/node_modules

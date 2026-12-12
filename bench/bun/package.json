@@ -1,0 +1,14 @@
+{
+  "name": "marmot-bench",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "bun_sqlite": "bun run bun_sqlite.ts",
+    "marmot_ts": "bun run marmot_ts.ts",
+    "typecheck": "tsgo --noEmit -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "@typescript/native-preview": "7.0.0-dev.20260707.2"
+  }
+}
