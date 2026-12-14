@@ -120,6 +120,65 @@ fn validate_emits_stable_json_and_fails_for_an_incomplete_database() {
 }
 
 #[test]
+fn validate_schema_only_skips_whole_database_scans() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("app.sqlite3");
+    let migrations = dir.path().join("db/migrations");
+    let source_root = dir.path().join("src");
+    fs::create_dir_all(&migrations).unwrap();
+    fs::create_dir_all(&source_root).unwrap();
+    let schema = "CREATE TABLE users (id INTEGER PRIMARY KEY);
+                  CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER REFERENCES users(id));";
+    fs::write(migrations.join("001_create.sql"), schema).unwrap();
+    let connection = Connection::open(&database).unwrap();
+    connection
+        .execute_batch(&format!(
+            "{schema}
+             CREATE TABLE schema_versions (
+               version TEXT PRIMARY KEY,
+               applied_at TEXT NOT NULL
+             ) STRICT;
+             INSERT INTO schema_versions VALUES ('001_create', '2026-01-01T00:00:00Z');
+             PRAGMA foreign_keys = OFF;
+             INSERT INTO posts (id, user_id) VALUES (1, 99);"
+        ))
+        .unwrap();
+    drop(connection);
+    let validate = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_marmot"))
+            .arg("validate")
+            .arg("--database")
+            .arg(&database)
+            .arg("--migrations-dir")
+            .arg(&migrations)
+            .arg("--source-root")
+            .arg(&source_root)
+            .arg("--migration-table")
+            .arg("schema_versions")
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+
+    // The orphaned post fails the foreign key scan, which schema-only skips.
+    assert!(!validate(&[]).status.success());
+    let output = validate(&["--schema-only", "--json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let names: Vec<&str> = json["databases"][0]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|check| check["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["views", "migrations"]);
+}
+
+#[test]
 fn dump_schema_writes_and_checks_a_deterministic_schema_file() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("app.sqlite3");

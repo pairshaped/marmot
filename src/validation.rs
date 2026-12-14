@@ -92,6 +92,19 @@ pub enum ValidationError {
 }
 
 pub fn validate(config: &ValidationConfig) -> Result<ValidationReport, ValidationError> {
+    let connection = open_read_only(config)?;
+    validate_connection(&connection, config)
+}
+
+/// Validate only the views and applied migrations of a database file, without the
+/// whole-database integrity and foreign key scans. Recovery uses this: the
+/// replication format already checksums every page it restores.
+pub fn validate_schema(config: &ValidationConfig) -> Result<ValidationReport, ValidationError> {
+    let connection = open_read_only(config)?;
+    validate_schema_connection(&connection, config)
+}
+
+fn open_read_only(config: &ValidationConfig) -> Result<Connection, ValidationError> {
     let connection = Connection::open_with_flags(
         &config.database,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -102,7 +115,7 @@ pub fn validate(config: &ValidationConfig) -> Result<ValidationReport, Validatio
     })?;
 
     views::register_view_analysis_functions(&connection, config.init_sql.as_deref())?;
-    validate_connection(&connection, config)
+    Ok(connection)
 }
 
 /// Validate an application-owned connection with its runtime functions already registered.

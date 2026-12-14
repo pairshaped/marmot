@@ -489,6 +489,14 @@ scheduled maintenance:
 marmot validate --full
 ```
 
+When something else already guarantees the pages, such as a replication format
+that checksums every file it restores, check only the views and applied
+migrations. This skips both whole-database scans:
+
+```sh
+marmot validate --schema-only
+```
+
 The report also identifies the bundled SQLite version, compile options, and
 whether planner statistics exist. Planner statistics are informational because
 some healthy databases have not needed `ANALYZE`.

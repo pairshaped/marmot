@@ -256,8 +256,13 @@ struct ValidateArgs {
     #[arg(long)]
     migration_table: Option<String>,
 
-    #[arg(long)]
+    #[arg(long, conflicts_with = "schema_only")]
     full: bool,
+
+    /// Check only the views and applied migrations, skipping the whole-database
+    /// integrity and foreign key scans.
+    #[arg(long)]
+    schema_only: bool,
 
     #[arg(long)]
     json: bool,
@@ -769,7 +774,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap_or_else(|| PathBuf::from(migrations::MIGRATION_DIR));
                 let migration_table =
                     resolved_migration_table(&args.migration_table, &target).to_string();
-                reports.push(validation::validate(&ValidationConfig {
+                let config = ValidationConfig {
                     database: target.database,
                     init_sql: target.init_sql,
                     source_root,
@@ -780,7 +785,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         IntegrityMode::Quick
                     },
-                })?);
+                };
+                reports.push(if args.schema_only {
+                    validation::validate_schema(&config)?
+                } else {
+                    validation::validate(&config)?
+                });
             }
             let output = ValidationOutput {
                 format_version: 1,
