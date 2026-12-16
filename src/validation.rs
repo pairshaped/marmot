@@ -20,6 +20,12 @@ pub struct ValidationConfig {
     pub migrations_dir: PathBuf,
     pub migration_table: String,
     pub integrity_mode: IntegrityMode,
+    /// Validate for a release older than the database. Migrations the database
+    /// has applied and the release does not ship, and views only a newer release
+    /// declares, are reported and allowed. A migration the release ships but the
+    /// database lacks still fails, and so does every other check. The default,
+    /// `false`, requires the applied migrations and views to match the release.
+    pub older_release: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -143,9 +149,14 @@ pub fn validate_connection_with_steps(
     step("foreign_keys");
     let foreign_keys = foreign_key_check(connection);
     step("views");
-    let views = view_check(connection, &config.source_root);
+    let views = view_check(connection, &config.source_root, config.older_release);
     step("migrations");
-    let migrations = migration_check(connection, &config.migrations_dir, &config.migration_table);
+    let migrations = migration_check(
+        connection,
+        &config.migrations_dir,
+        &config.migration_table,
+        config.older_release,
+    );
     let checks = vec![integrity, foreign_keys, views, migrations];
     let runtime = runtime_report(connection)?;
 
@@ -165,8 +176,13 @@ pub fn validate_schema_connection(
     config: &ValidationConfig,
 ) -> Result<ValidationReport, ValidationError> {
     let checks = vec![
-        view_check(connection, &config.source_root),
-        migration_check(connection, &config.migrations_dir, &config.migration_table),
+        view_check(connection, &config.source_root, config.older_release),
+        migration_check(
+            connection,
+            &config.migrations_dir,
+            &config.migration_table,
+            config.older_release,
+        ),
     ];
     let runtime = runtime_report(connection)?;
 
@@ -214,11 +230,18 @@ fn foreign_key_check(connection: &Connection) -> ValidationCheck {
     }
 }
 
-fn view_check(connection: &Connection, source_root: &Path) -> ValidationCheck {
+fn view_check(connection: &Connection, source_root: &Path, older_release: bool) -> ValidationCheck {
     let result = views::discover(source_root)
         .and_then(|definitions| views::audit_connection(connection, &definitions));
     match result {
         Ok(audit) if audit.database_only.is_empty() => passed("views"),
+        Ok(audit) if older_release => passed_with(
+            "views",
+            audit
+                .database_only
+                .into_iter()
+                .map(|name| format!("view declared only by a newer release: {name}")),
+        ),
         Ok(audit) => failed(
             "views",
             audit
@@ -234,6 +257,7 @@ fn migration_check(
     connection: &Connection,
     migrations_dir: &Path,
     migration_table: &str,
+    older_release: bool,
 ) -> ValidationCheck {
     let expected = match migrations::versions_from(migrations_dir) {
         Ok(versions) => versions.into_iter().collect::<BTreeSet<_>>(),
@@ -259,16 +283,28 @@ fn migration_check(
         .difference(&applied)
         .map(|version| format!("pending migration: {version}"))
         .collect::<Vec<_>>();
-    details.extend(
-        applied
-            .difference(&expected)
-            .map(|version| format!("untracked migration: {version}")),
-    );
+    let untracked = applied
+        .difference(&expected)
+        .map(|version| format!("untracked migration: {version}"))
+        .collect::<Vec<_>>();
 
-    if details.is_empty() {
-        passed("migrations")
+    if older_release {
+        // Only a pending migration is a failure: the release needs a schema
+        // the database does not have. Newer applied migrations are the normal
+        // state after a code rollback, which never reverses the schema.
+        if details.is_empty() {
+            passed_with("migrations", untracked)
+        } else {
+            details.extend(untracked);
+            failed("migrations", details)
+        }
     } else {
-        failed("migrations", details)
+        details.extend(untracked);
+        if details.is_empty() {
+            passed("migrations")
+        } else {
+            failed("migrations", details)
+        }
     }
 }
 
@@ -322,10 +358,15 @@ fn valid_identifier(name: &str) -> bool {
 }
 
 fn passed(name: &'static str) -> ValidationCheck {
+    passed_with(name, Vec::new())
+}
+
+/// A passing check that still reports what it allowed.
+fn passed_with(name: &'static str, details: impl IntoIterator<Item = String>) -> ValidationCheck {
     ValidationCheck {
         name,
         status: CheckStatus::Passed,
-        details: Vec::new(),
+        details: details.into_iter().collect(),
     }
 }
 
@@ -382,6 +423,7 @@ mod tests {
                 migrations_dir,
                 migration_table: "schema_versions".to_string(),
                 integrity_mode: IntegrityMode::Quick,
+                older_release: false,
             },
         )
     }
@@ -519,6 +561,80 @@ mod tests {
             check
                 .details
                 .contains(&"untracked migration: 999_unknown".to_string())
+        );
+    }
+
+    #[test]
+    fn an_older_release_allows_newer_applied_migrations_and_views_but_not_pending_ones() {
+        let (_temporary, mut config) = fixture();
+        let connection = Connection::open(&config.database).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO schema_versions VALUES ('002_newer', datetime('now'));
+                 CREATE VIEW view_newer (id) AS SELECT id FROM users;",
+            )
+            .unwrap();
+
+        // Strict validation still refuses a database ahead of its release.
+        let strict = validate(&config).unwrap();
+        assert!(!strict.passed());
+
+        config.older_release = true;
+        let report = validate(&config).unwrap();
+        assert!(report.passed());
+        let migrations = report
+            .checks
+            .iter()
+            .find(|check| check.name == "migrations")
+            .unwrap();
+        assert_eq!(migrations.details, ["untracked migration: 002_newer"]);
+        let views = report
+            .checks
+            .iter()
+            .find(|check| check.name == "views")
+            .unwrap();
+        assert_eq!(views.details.len(), 1);
+
+        // A release migration the database lacks is still a failure.
+        fs::write(
+            config.migrations_dir.join("003_needed.sql"),
+            "ALTER TABLE users ADD COLUMN email TEXT;",
+        )
+        .unwrap();
+        let report = validate(&config).unwrap();
+        assert!(!report.passed());
+        let migrations = report
+            .checks
+            .iter()
+            .find(|check| check.name == "migrations")
+            .unwrap();
+        assert!(
+            migrations
+                .details
+                .contains(&"pending migration: 003_needed".to_string())
+        );
+    }
+
+    #[test]
+    fn an_older_release_still_runs_the_other_checks() {
+        let (_temporary, mut config) = fixture();
+        config.older_release = true;
+        let connection = Connection::open(&config.database).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 INSERT INTO registrations (id, user_id) VALUES (1, 99);",
+            )
+            .unwrap();
+
+        let report = validate(&config).unwrap();
+
+        assert!(!report.passed());
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|check| check.name == "foreign_keys" && check.status == CheckStatus::Failed)
         );
     }
 

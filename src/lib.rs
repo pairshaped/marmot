@@ -21,6 +21,7 @@ mod sql_files;
 pub mod sql_text;
 pub mod sqlite;
 pub mod statement_inventory;
+pub mod statement_prepare;
 pub mod validation;
 pub mod value_sets;
 pub mod views;

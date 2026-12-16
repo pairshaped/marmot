@@ -68,6 +68,18 @@ enum Command {
         #[arg(long)]
         owner_config: Vec<PathBuf>,
     },
+    /// Prepare every raw companion statement against a schema dump, running none.
+    /// Reports every statement that no longer prepares and exits nonzero if any
+    /// fails. Use it to prove an older source tree still runs on a newer schema.
+    CheckStatements {
+        /// Schema SQL dump (`marmot dump-schema` output) of the database to prepare against.
+        #[arg(long)]
+        schema: PathBuf,
+        #[arg(long, required = true)]
+        owner_config: Vec<PathBuf>,
+        #[arg(long)]
+        report: Option<PathBuf>,
+    },
     Generate(GenerateArgs),
     Migrate(MigrateArgs),
     /// Replay numbered migrations in memory and check the resulting SQL policy.
@@ -263,6 +275,12 @@ struct ValidateArgs {
     /// integrity and foreign key scans.
     #[arg(long)]
     schema_only: bool,
+
+    /// Validate for a release older than the database, such as after a code
+    /// rollback: applied migrations the release does not ship are allowed.
+    /// Migrations the release ships must still be applied.
+    #[arg(long)]
+    older_release: bool,
 
     #[arg(long)]
     json: bool,
@@ -468,6 +486,44 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
             if !result.passed() || (reduced && !ratchet) {
                 return Err("query-plan policy failed or baseline can shrink; inspect report, run --ratchet for reductions".into());
+            }
+        }
+        Command::CheckStatements {
+            schema,
+            owner_config,
+            report,
+        } => {
+            let mut roots = Vec::new();
+            for path in owner_config {
+                let owner = FileConfig::read_optional(&path)?;
+                roots.push(
+                    owner
+                        .source_root
+                        .ok_or_else(|| format!("{} has no source_root", path.display()))?,
+                );
+            }
+            let result = marmot::statement_prepare::check_schema(
+                &schema,
+                &roots,
+                file_config.init_sql.as_deref(),
+                &std::env::current_dir()?,
+            )?;
+            let json = serde_json::to_string_pretty(&result)?;
+            if let Some(path) = report {
+                std::fs::write(path, &json)?;
+            } else {
+                println!("{json}");
+            }
+            for failure in &result.failures {
+                eprintln!("{}: {}", failure.statement, failure.error);
+            }
+            eprintln!(
+                "Statements: {} checked, {} failing",
+                result.statements,
+                result.failures.len()
+            );
+            if !result.passed() {
+                return Err("some statements no longer prepare against the schema".into());
             }
         }
         Command::Inspect(args) => {
@@ -785,6 +841,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         IntegrityMode::Quick
                     },
+                    older_release: args.older_release,
                 };
                 reports.push(if args.schema_only {
                     validation::validate_schema(&config)?
