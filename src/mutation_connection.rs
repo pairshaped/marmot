@@ -1,12 +1,13 @@
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, Savepoint, Transaction};
 
 mod sealed {
-    use super::{Connection, Transaction};
+    use super::{Connection, Savepoint, Transaction};
 
     pub trait Sealed {}
 
     impl Sealed for &mut Connection {}
     impl Sealed for &Transaction<'_> {}
+    impl Sealed for &Savepoint<'_> {}
 }
 
 /// A connection authorized for generated mutation SQL.
@@ -39,6 +40,14 @@ impl MutationConnection for &mut Connection {
 }
 
 impl MutationConnection for &Transaction<'_> {
+    fn as_connection(&self) -> &Connection {
+        self
+    }
+}
+
+/// A savepoint nests inside a caller's transaction or savepoint, so a write
+/// helper can stay atomic on its own and still join a larger atomic write.
+impl MutationConnection for &Savepoint<'_> {
     fn as_connection(&self) -> &Connection {
         self
     }
