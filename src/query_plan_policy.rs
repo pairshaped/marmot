@@ -411,6 +411,28 @@ fn foreign_key_indexes(connection: &rusqlite::Connection) -> rusqlite::Result<Fo
         let (parent, child, index) = row?;
         indexes.entry(parent).or_default().insert((child, index));
     }
+    // A child whose only foreign key column is its INTEGER PRIMARY KEY has no index of its own:
+    // SQLite finds its rows by rowid. The empty index name marks that lookup.
+    let mut rowid_children = connection.prepare(
+        "select distinct lower(fk.\"table\"), child.name
+         from sqlite_schema child, pragma_foreign_key_list(child.name) fk
+         where child.type='table'
+           and (select count(*) from pragma_foreign_key_list(child.name) same where same.id=fk.id) = 1
+           and (select count(*) from pragma_table_info(child.name) where pk>0) = 1
+           and exists (
+             select 1 from pragma_table_info(child.name) col
+             where col.pk=1 and col.name=fk.\"from\" collate nocase and col.type='INTEGER' collate nocase
+           )",
+    )?;
+    for row in rowid_children.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })? {
+        let (parent, child) = row?;
+        indexes
+            .entry(parent)
+            .or_default()
+            .insert((child, String::new()));
+    }
     Ok(indexes)
 }
 
@@ -444,6 +466,11 @@ fn foreign_key_searches(
         .flat_map(|variant| &variant.plan.steps)
         .filter(|step| {
             children.iter().any(|(child, index)| {
+                if index.is_empty() {
+                    return step
+                        .detail
+                        .starts_with(&format!("SEARCH {child} USING INTEGER PRIMARY KEY ("));
+                }
                 ["INDEX", "COVERING INDEX"].iter().any(|kind| {
                     step.detail
                         .starts_with(&format!("SEARCH {child} USING {kind} {index} ("))
@@ -509,10 +536,12 @@ fn added_indexed_searches_only(
                 matched += 1;
             } else {
                 // Additional work must be an indexed leaf lookup. A new scan,
-                // sort, primary-key probe or subtree still needs review.
+                // sort or subtree still needs review. A primary-key probe counts only as a foreign key
+                // child's rowid lookup, which `foreign_key_searches` names.
                 let indexed = detail.starts_with("SEARCH ")
                     && (detail.contains(" USING INDEX ")
-                        || detail.contains(" USING COVERING INDEX "));
+                        || detail.contains(" USING COVERING INDEX ")
+                        || detail.contains(" USING INTEGER PRIMARY KEY "));
                 if !indexed
                     || !foreign_key_searches.contains(detail)
                     || new.iter().any(|(parent, _)| *parent == Some(position))
@@ -1571,6 +1600,34 @@ mod tests {
             "an added indexed FK lookup preserves existing findings: {after:?}"
         );
         assert!(after.next_baseline.is_reduction_of(&policy.baseline));
+    }
+    #[test]
+    fn query_plan_baseline_accepts_an_added_rowid_keyed_foreign_key_check() {
+        let (directory, connection, roots) =
+            fixture("-- func: remove\ndelete from participants where id=@id");
+        connection.execute_batch("pragma foreign_keys=on; create table retained_child(participant_id integer references participants(id));").unwrap();
+        let mut policy = Policy {
+            version: 1,
+            fixed_tables: BTreeMap::new(),
+            exceptions: Vec::new(),
+            baseline: Baseline::default(),
+        };
+        let before = check_sources(&connection, &roots, directory.path(), &policy).unwrap();
+        policy
+            .baseline
+            .entries
+            .push(before.statements[0].baseline_entry());
+        // The child's primary key is the foreign key, so SQLite finds its row by rowid.
+        connection.execute_batch("create table keyed_child(participant_id integer primary key references participants(id) on delete cascade);").unwrap();
+        let after = check_sources(&connection, &roots, directory.path(), &policy).unwrap();
+        assert_ne!(
+            before.statements[0].plan_hash,
+            after.statements[0].plan_hash
+        );
+        assert!(
+            after.passed(),
+            "an added rowid FK lookup preserves existing findings: {after:?}"
+        );
     }
     #[test]
     fn query_plan_baseline_limits_additions_to_indexed_leaf_searches() {
