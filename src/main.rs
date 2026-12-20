@@ -110,8 +110,9 @@ struct Args {
     #[arg(long)]
     output: Option<PathBuf>,
 
-    #[arg(long, value_enum, default_value_t = Target::Rust)]
-    target: Target,
+    /// Output language. Defaults to the configured target, then Rust.
+    #[arg(long, value_enum)]
+    target: Option<Target>,
 
     #[arg(long)]
     check: bool,
@@ -977,7 +978,7 @@ fn configs(args: Args, file_config: &FileConfig) -> Result<Vec<AnalysisTarget>, 
     let targets = database_targets(args.database, args.database_name, file_config)?;
     let cli_source_root = args.source_root;
     let output = args.output;
-    let target = args.target;
+    let target = args.target.or(file_config.target).unwrap_or(Target::Rust);
     let check = args.check;
     let statement_labels = args.statement_labels;
 

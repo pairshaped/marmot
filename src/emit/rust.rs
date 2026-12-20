@@ -566,7 +566,7 @@ fn temporal_error(value: &str, expected: &'static str) -> TemporalParseError {
 "#
 }
 
-fn sql_file_name(query: &Query) -> String {
+pub(super) fn sql_file_name(query: &Query) -> String {
     query
         .source_path
         .file_name()
@@ -635,7 +635,10 @@ fn query_uses_temporal(query: &Query) -> bool {
 }
 
 fn value_type_is_temporal(value_type: &ValueType) -> bool {
-    matches!(value_type, ValueType::DbDate | ValueType::DbDateTime)
+    matches!(
+        value_type.storage(),
+        ValueType::DbDate | ValueType::DbDateTime
+    )
 }
 
 fn validate_generated_names(queries: &[&Query]) -> Result<()> {
@@ -864,7 +867,7 @@ fn render_query_sql(
 /// The comment SQLite returns from `sqlite3_sql`, so a statement names its own
 /// companion file and function. The path is the SQL file's path as the Marmot
 /// config sees it, and the function is the `-- func:` name.
-fn statement_label(query: &Query, enabled: bool) -> String {
+pub(super) fn statement_label(query: &Query, enabled: bool) -> String {
     if !enabled {
         return String::new();
     }
@@ -1176,12 +1179,12 @@ fn render_bindings(query: &Query, lowered: &LoweredSqlParameters<'_>) -> String 
 }
 
 #[derive(Debug)]
-struct LoweredSqlParameters<'a> {
-    sql: String,
-    bindings: Vec<&'a Parameter>,
+pub(super) struct LoweredSqlParameters<'a> {
+    pub(super) sql: String,
+    pub(super) bindings: Vec<&'a Parameter>,
 }
 
-fn lower_sql_parameters(query: &Query) -> LoweredSqlParameters<'_> {
+pub(super) fn lower_sql_parameters(query: &Query) -> LoweredSqlParameters<'_> {
     lower_sql_parameters_for(query, &query.sql)
 }
 

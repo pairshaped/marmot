@@ -1,8 +1,8 @@
 # Marmot
 
-Marmot analyzes SQL against SQLite and generates typed Rust database code. It
-also owns the migration, seed, reset, schema-dump, and declarative-view tooling
-used by repository applications.
+Marmot analyzes SQL against SQLite and generates typed Rust or TypeScript
+bindings. It also owns migrations, seeds, resets, schema dumps and declarative
+views for repository applications.
 
 The [architecture decision index](docs/adr/README.md) governs its design. The
 [Rust SQLite benchmark](docs/evidence/rusqlite-benchmark.md) is dated supporting
@@ -21,7 +21,7 @@ src/orders.sql
 
 and generate direct database code from those colocated SQL files.
 
-The first target is Rust + `rusqlite`. The useful end state is a shared analyzer with multiple emitters:
+Rust with `rusqlite` is the default target. Both emitters use the same analyzer.
 
 ```text
 SQL files + SQLite schema
@@ -30,14 +30,14 @@ SQL files + SQLite schema
 query model
         |
         +-- Rust / rusqlite
-        +-- Gleam / sqlight
+        +-- TypeScript / structural SQLite connections
 ```
 
 ## Public boundary
 
 Marmot's supported boundary is the CLI plus the public modules and re-exports
 in `src/lib.rs`. Applications provide SQL files, SQLite schema, and
-`marmot.toml`; generated Rust and schema dumps are derived output.
+`marmot.toml`. Bindings and schema dumps are derived output.
 
 Marmot:
 
@@ -122,6 +122,10 @@ schema_output = "db/schema.sql"
 ```
 
 Use another config path with `--config path/to/marmot.toml`. CLI flags override config values.
+
+Set `target = "typescript"` in `[tools.marmot]` or pass
+`generate --target typescript` for TypeScript bindings. See [ADR 0011](docs/adr/0011-typescript-output-target.md)
+for connection interfaces, branded column types and output ownership.
 
 `output` names the shared output folder, not the place query bindings go. Marmot
 writes each query file's bindings beside the SQL (see
@@ -646,16 +650,18 @@ Marmot should borrow ideas carefully, and only copy code when there is a clear r
 
 `marmot generate` skips an owner only when its inputs and published output
 bytes match the last successful run. `generate --force` always regenerates.
-`generate --check` always performs analysis and checks binding declarations;
-it neither reads nor writes the cache.
+`generate --check` always performs analysis and checks binding freshness. Rust
+checks also verify module declarations. Check mode neither reads nor writes the cache.
 
 The input fingerprint includes:
 
 - Effective target configuration after CLI and environment overrides, temporal
   settings, serialization settings, and the selected config file's bytes.
-- Discovered companion SQL paths and bytes, and their adjacent Rust module
-  paths. Rust module contents are checked by `--check`; editing a function
-  body alone does not require SQL generation.
+- Discovered companion SQL paths and bytes, and their adjacent Rust or
+  TypeScript module paths. Editing a function body alone does not require
+  SQL generation.
+- Value-set declarations, Rust scoped-ID declarations and referenced gates,
+  or TypeScript `column_types.toml`, as applicable to the target.
 - View SQL membership and bytes under both `source_root/db_views` and
   `view_source_root/db_views`, including when those roots differ.
 - Migration and configured bootstrap SQL membership and bytes, and `init_sql`.

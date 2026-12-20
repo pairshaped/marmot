@@ -1,22 +1,29 @@
 mod rust;
+mod typescript;
 mod visibility;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use crate::config::{Config, Target};
+use crate::discovery::companion_extension;
 use crate::error::{Error, Result};
 use crate::model::Project;
 use crate::publication::{self, Plan};
 use crate::views::{self, ViewDefinition};
 
-pub use rust::output_paths;
+/// The paths a project writes, for collision checks between targets.
+pub fn output_paths(config: &Config, project: &Project) -> BTreeSet<PathBuf> {
+    match config.target {
+        Target::Rust => rust::output_paths(config, project),
+        Target::TypeScript => typescript::output_paths(config, project),
+    }
+}
 
-/// Every Rust file Marmot may delete: any adjacent binding under the source
-/// root and any Rust file in the shared output folder, such as a retired
-/// central tree.
+/// Adjacent bindings and shared artifacts that belong to this target.
 pub fn managed_files(config: &Config) -> Result<BTreeSet<PathBuf>> {
     let mut managed = BTreeSet::new();
+    let adjacent_suffix = format!(".generated.{}", companion_extension(config.target));
     for (root, adjacent_only) in [(&config.source_root, true), (&config.output, false)] {
         if !root.exists() {
             continue;
@@ -35,9 +42,14 @@ pub fn managed_files(config: &Config) -> Result<BTreeSet<PathBuf>> {
             })?;
             let name = entry.file_name().to_string_lossy();
             let owned = if adjacent_only {
-                name.ends_with(".generated.rs")
+                name.ends_with(&adjacent_suffix)
             } else {
-                name.ends_with(".rs") || name.ends_with(".generated.rs")
+                match config.target {
+                    Target::Rust => name.ends_with(".rs"),
+                    Target::TypeScript => {
+                        entry.depth() == 1 && typescript::SHARED_FILES.contains(&name.as_ref())
+                    }
+                }
             };
             if entry.file_type().is_file() && owned {
                 managed.insert(entry.path().to_path_buf());
@@ -176,6 +188,25 @@ fn plan(
             managed: managed_files(config)?,
             prune_root: Some(config.output.clone()),
         },
+        Target::TypeScript => {
+            let rust_only = [
+                ("serialize_modules", !serialize_modules.is_empty()),
+                ("public_bindings", public_bindings.is_some()),
+                ("no_debug_bindings", !no_debug_bindings.is_empty()),
+            ];
+            if let Some((setting, _)) = rust_only.iter().find(|(_, set)| *set) {
+                return Err(Error::InvalidTypeScript {
+                    reason: format!(
+                        "{setting} is a Rust target setting; remove it from this target's config"
+                    ),
+                });
+            }
+            Plan {
+                desired: typescript::render_project(config, project, statement_labels)?,
+                managed: managed_files(config)?,
+                prune_root: Some(config.output.clone()),
+            }
+        }
     };
     if let Some(definitions) = definitions {
         let path = views_path(config);

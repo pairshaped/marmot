@@ -1,6 +1,7 @@
 pub mod analyzer;
 pub mod builtin_themes;
 pub mod check;
+pub mod column_types;
 pub mod config;
 pub mod discovery;
 pub mod emit;

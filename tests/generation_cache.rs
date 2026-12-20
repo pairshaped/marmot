@@ -102,6 +102,74 @@ fn unchanged_generation_skips_and_preserves_published_file_times() {
 }
 
 #[test]
+fn typescript_generation_tracks_declarations_and_owner_inputs() {
+    let fixture = Fixture::new();
+    let config = fixture.file("marmot.toml");
+    let mut settings = fs::read_to_string(&config).unwrap();
+    settings.push_str("target = \"typescript\"\n");
+    fs::write(config, settings).unwrap();
+    let companion = fixture.file("src/items.ts");
+    fs::write(&companion, "").unwrap();
+    let binding = fixture.file("src/items.generated.ts");
+    let shared = fixture.file("src/generated/sql");
+    let rust = fixture.file("src/items.generated.rs");
+
+    fixture.run(&["--target", "rust"]);
+    let rust_output = fs::read(&rust).unwrap();
+    assert!(!binding.exists());
+    fixture.run(&[]);
+    assert!(fixture.run(&[]).contains("Skipped"));
+
+    let types = fixture.file("src/column_types.toml");
+    fs::write(
+        &types,
+        "[types.ItemId]\nmodule = \"@test/types\"\nparse = \"itemId\"\ncolumns = [\"items.id\"]\n",
+    )
+    .unwrap();
+    assert!(!fixture.generate(&["--check"]).status.success());
+    assert!(!fixture.run(&[]).contains("Skipped"));
+    assert!(fs::read_to_string(&binding).unwrap().contains("id: ItemId"));
+
+    let sets = fixture.file("src/value_sets.toml");
+    fs::write(
+        &sets,
+        "[sets.ItemName]\nvalues = [\"toy\"]\ncolumns = [\"items.name\"]\n",
+    )
+    .unwrap();
+    assert!(!fixture.run(&[]).contains("Skipped"));
+    assert!(shared.join("value_sets.ts").is_file());
+    assert!(fixture.run(&[]).contains("Skipped"));
+    fs::remove_file(sets).unwrap();
+    fs::remove_file(types).unwrap();
+    assert!(!fixture.run(&[]).contains("Skipped"));
+    assert!(!shared.join("value_sets.ts").exists());
+
+    let nested = fixture.file("src/nested");
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join("marmot.toml"), "[tools.marmot]\n").unwrap();
+    fs::write(nested.join("items.sql"), "invalid SQL").unwrap();
+    fs::write(nested.join("items.ts"), "").unwrap();
+    let nested_binding = nested.join("items.generated.ts");
+    fs::write(&nested_binding, "child binding").unwrap();
+    let manual = shared.join("notes.ts");
+    fs::write(&manual, "handwritten module").unwrap();
+    assert!(!fixture.run(&["--force"]).contains("Skipped"));
+    fixture.run(&["--check"]);
+
+    fs::remove_file(companion).unwrap();
+    let stale = fixture.generate(&["--check"]);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("items.generated.ts"));
+    assert!(binding.exists());
+    fixture.run(&[]);
+    assert!(!binding.exists());
+    assert!(!shared.join("marmot.ts").exists());
+    assert_eq!(fs::read_to_string(nested_binding).unwrap(), "child binding");
+    assert_eq!(fs::read_to_string(manual).unwrap(), "handwritten module");
+    assert_eq!(fs::read(rust).unwrap(), rust_output);
+}
+
+#[test]
 fn each_input_class_invalidates_a_warm_receipt() {
     for change in [
         "sql",

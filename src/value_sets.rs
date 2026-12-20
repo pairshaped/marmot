@@ -6,6 +6,7 @@ use heck::ToPascalCase;
 use serde::Deserialize;
 use syn::parse::Parser;
 
+use crate::config::Target;
 use crate::error::{Error, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,10 +157,18 @@ fn read(path: &Path) -> Result<Declaration> {
 }
 
 pub fn input_paths(source_root: &Path) -> Result<BTreeSet<PathBuf>> {
-    Ok(load(source_root)?.inputs)
+    input_paths_for(source_root, Target::Rust)
+}
+
+pub fn input_paths_for(source_root: &Path, target: Target) -> Result<BTreeSet<PathBuf>> {
+    Ok(load_for(source_root, target)?.inputs)
 }
 
 pub(crate) fn load(source_root: &Path) -> Result<Registry> {
+    load_for(source_root, Target::Rust)
+}
+
+pub(crate) fn load_for(source_root: &Path, target: Target) -> Result<Registry> {
     let path = source_root.join("value_sets.toml");
     let mut registry = Registry::default();
     registry.inputs.insert(path.clone());
@@ -187,7 +196,7 @@ pub(crate) fn load(source_root: &Path) -> Result<Registry> {
     homes.push((path, declaration, true));
     for (home_path, home, owned) in homes {
         registry.inputs.insert(home_path.clone());
-        let sets = home_sets(&home, &home_path, !owned)
+        let sets = home_sets(&home, &home_path, !owned, target)
             .map_err(|error| invalid(format!("{}: {error}", home_path.display())))?;
         for set in sets {
             if !names.insert(set.name.clone()) {
@@ -207,11 +216,13 @@ pub(crate) fn load(source_root: &Path) -> Result<Registry> {
                     )));
                 }
             }
-            let rust = home.sets[&set.name]
-                .rust
-                .validate(&set.name)
-                .map_err(|error| invalid(format!("{}: {error}", home_path.display())))?;
-            registry.rust.insert(set.rust_path.clone(), rust);
+            if target == Target::Rust {
+                let rust = home.sets[&set.name]
+                    .rust
+                    .validate(&set.name)
+                    .map_err(|error| invalid(format!("{}: {error}", home_path.display())))?;
+                registry.rust.insert(set.rust_path.clone(), rust);
+            }
             if owned {
                 registry.owned.push(set.clone());
             }
@@ -225,7 +236,11 @@ fn home_sets(
     declaration: &Declaration,
     declaration_path: &Path,
     imported: bool,
+    target: Target,
 ) -> Result<Vec<ValueSet>> {
+    if target == Target::TypeScript {
+        return typescript_sets(declaration, declaration_path);
+    }
     if declaration.sets.is_empty() {
         if imported || declaration.module.is_some() {
             return Err(invalid("a home registry requires nonempty sets"));
@@ -303,6 +318,46 @@ fn home_sets(
             values: set.values.clone(),
             columns,
             rust_attributes: set.rust_attributes.clone(),
+            declaration_path: declaration_path.to_path_buf(),
+        });
+    }
+    Ok(sets)
+}
+
+/// Value sets for the TypeScript target. The Rust module path, attributes and
+/// visibility do not apply; values are string literals, so only exact
+/// duplicates are rejected.
+fn typescript_sets(declaration: &Declaration, declaration_path: &Path) -> Result<Vec<ValueSet>> {
+    let mut sets = Vec::new();
+    for (name, set) in &declaration.sets {
+        if !crate::column_types::is_identifier(name) {
+            return Err(invalid(format!("invalid TypeScript type name {name}")));
+        }
+        if set.values.is_empty() || set.columns.is_empty() {
+            return Err(invalid(format!(
+                "{name} requires nonempty values and columns"
+            )));
+        }
+        let mut seen = BTreeSet::new();
+        for value in &set.values {
+            if !seen.insert(value) {
+                return Err(invalid(format!("{name}: duplicate value {value:?}")));
+            }
+        }
+        let mut columns = Vec::new();
+        for column in &set.columns {
+            let parts = column.split('.').collect::<Vec<_>>();
+            if parts.len() != 2 || parts.iter().any(|part| part.is_empty()) {
+                return Err(invalid(format!("expected table.column, got {column:?}")));
+            }
+            columns.push((parts[0].to_ascii_lowercase(), parts[1].to_ascii_lowercase()));
+        }
+        sets.push(ValueSet {
+            rust_path: name.clone(),
+            name: name.clone(),
+            values: set.values.clone(),
+            columns,
+            rust_attributes: Vec::new(),
             declaration_path: declaration_path.to_path_buf(),
         });
     }

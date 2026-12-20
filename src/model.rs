@@ -106,6 +106,18 @@ pub enum ValueType {
     Value,
     ValueSet(crate::value_sets::ValueSet),
     ScopedId(ScopedIdType),
+    /// An application type bound to a column by `column_types.toml`. Only the
+    /// TypeScript target produces it.
+    ColumnType(ColumnTypeRef),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnTypeRef {
+    pub name: String,
+    pub module: String,
+    pub parse: String,
+    /// The storage type the value is checked as before it is parsed.
+    pub storage: Box<ValueType>,
 }
 
 impl ValueType {
@@ -142,6 +154,14 @@ impl ValueType {
         }
     }
 
+    /// The type stored in SQLite: a column type's storage, otherwise the type itself.
+    pub fn storage(&self) -> &Self {
+        match self {
+            Self::ColumnType(column_type) => column_type.storage.storage(),
+            other => other,
+        }
+    }
+
     pub fn rust_type(&self) -> &str {
         match self {
             Self::I64 => "i64",
@@ -154,6 +174,7 @@ impl ValueType {
             Self::Value => "rusqlite::types::Value",
             Self::ValueSet(set) => &set.rust_path,
             Self::ScopedId(id) => &id.rust_type,
+            Self::ColumnType(column_type) => column_type.storage.rust_type(),
         }
     }
 }
@@ -201,7 +222,7 @@ impl Parameter {
     }
 }
 
-pub fn sanitize_identifier(name: &str) -> String {
+pub(crate) fn clean_identifier(name: &str) -> String {
     let mut cleaned = String::new();
     for c in name.to_ascii_lowercase().chars() {
         match c {
@@ -219,14 +240,23 @@ pub fn sanitize_identifier(name: &str) -> String {
         cleaned.insert(0, '_');
     }
 
-    if is_rust_reserved_word(&cleaned) {
-        cleaned.push('_');
-    }
-
     cleaned
 }
 
-fn is_rust_reserved_word(name: &str) -> bool {
+/// The Rust spelling of a neutral identifier: a keyword gets a trailing `_`.
+fn rust_identifier(name: &str) -> String {
+    if is_rust_reserved_word(name) {
+        format!("{name}_")
+    } else {
+        name.to_string()
+    }
+}
+
+pub fn sanitize_identifier(name: &str) -> String {
+    rust_identifier(&clean_identifier(name))
+}
+
+pub(crate) fn is_rust_reserved_word(name: &str) -> bool {
     matches!(
         name,
         "as" | "async"

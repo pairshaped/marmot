@@ -28,6 +28,10 @@ schema_output = "db/schema.sql"
 
 CLI flags override config values. `DATABASE_URL` may provide the top-level database path when no `--database` flag is present and no named database reference is selected.
 
+`generate` and `inspect` use `--target` when supplied, then `[tools.marmot].target`.
+The default is `rust`. Use `typescript` for the bindings in
+[ADR 0011](0011-typescript-output-target.md).
+
 Named database references live under `[tools.marmot.databases.NAME]`:
 
 ```toml

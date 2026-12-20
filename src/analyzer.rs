@@ -6,8 +6,8 @@ use std::path::Path;
 use heck::{ToPascalCase, ToSnakeCase};
 use rusqlite::Connection;
 
-use crate::config::{Config, TemporalConfig};
-use crate::discovery::discover_sql_files;
+use crate::config::{Config, Target, TemporalConfig};
+use crate::discovery::discover_sql_files_for;
 use crate::error::{Error, Result};
 use crate::model::{
     Column, ColumnChoice, ColumnSubstitution, ConnectionAccess, Parameter, Project, Query,
@@ -73,7 +73,7 @@ pub fn analyze_project_snapshot(
     let schema_fingerprint =
         crate::schema::fingerprint(conn).map_err(|source| Error::InspectDatabase { source })?;
     let mut schema = load_schema(conn, &config.temporal)?;
-    for set in crate::value_sets::load(&config.source_root)?.sets {
+    for set in crate::value_sets::load_for(&config.source_root, config.target)?.sets {
         for (table, column) in &set.columns {
             let target = schema
                 .tables
@@ -96,8 +96,16 @@ pub fn analyze_project_snapshot(
         }
     }
     value_sets::annotate_views(conn, &mut schema, &config.database)?;
-    let scoped_registry = crate::scoped_ids::load(&config.source_root)?;
-    let files = discover_sql_files(&config.source_root)?;
+    if config.target == Target::TypeScript {
+        apply_column_types(&mut schema, &config.source_root)?;
+    }
+    // Scoped IDs are Rust-only; the TypeScript target refuses their directives below.
+    let scoped_registry = if config.target == Target::TypeScript {
+        crate::scoped_ids::Registry::default()
+    } else {
+        crate::scoped_ids::load(&config.source_root)?
+    };
+    let files = discover_sql_files_for(&config.source_root, config.target)?;
     let mut queries = Vec::new();
 
     for file in files {
@@ -111,6 +119,22 @@ pub fn analyze_project_snapshot(
         })?;
 
         for block in blocks {
+            if config.target == Target::TypeScript {
+                let directive = if block.scope.produces.is_some() {
+                    Some("`-- produces:` (scoped IDs)")
+                } else if !block.scope.consumes.is_empty() {
+                    Some("`-- consumes:` (scoped IDs)")
+                } else {
+                    None
+                };
+                if let Some(directive) = directive {
+                    return Err(Error::UnsupportedForTypeScript {
+                        directive: directive.to_string(),
+                        query: block.function_name.clone(),
+                        path: file.path.clone(),
+                    });
+                }
+            }
             let variants = analyze_column_variants(
                 conn,
                 &schema,
@@ -630,6 +654,41 @@ struct SchemaColumn {
     primary_key: bool,
     rowid_alias: bool,
     ordinal: i64,
+}
+
+/// Bind each declared column type to its table columns. A column keeps one
+/// application type; a value set on the same column is a conflict.
+fn apply_column_types(schema: &mut Schema, source_root: &Path) -> Result<()> {
+    for declared in crate::column_types::load(source_root)?.types {
+        for (table, column) in &declared.columns {
+            let target = schema
+                .tables
+                .get_mut(table)
+                .and_then(|columns| columns.get_mut(column))
+                .ok_or_else(|| {
+                    crate::column_types::invalid(format!(
+                        "{}: type {} references unknown column {table}.{column}",
+                        declared.declaration_path.display(),
+                        declared.name
+                    ))
+                })?;
+            if let ValueType::ValueSet(set) = &target.column_type {
+                return Err(crate::column_types::invalid(format!(
+                    "{}: {table}.{column} has value set {} and column type {}; a column takes one",
+                    declared.declaration_path.display(),
+                    set.name,
+                    declared.name
+                )));
+            }
+            target.column_type = ValueType::ColumnType(crate::model::ColumnTypeRef {
+                name: declared.name.clone(),
+                module: declared.module.clone(),
+                parse: declared.parse.clone(),
+                storage: Box::new(target.column_type.clone()),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn load_schema(conn: &Connection, temporal: &TemporalConfig) -> Result<Schema> {
@@ -1217,6 +1276,7 @@ fn declared_type_for_value_type(value_type: &ValueType) -> &'static str {
         ValueType::Bytes => "blob",
         ValueType::Value => "",
         ValueType::DbDate | ValueType::DbDateTime => "text",
+        ValueType::ColumnType(column_type) => declared_type_for_value_type(&column_type.storage),
     }
 }
 
@@ -1642,7 +1702,7 @@ fn validate_temporal_parameter_inferences(
 
     let mut temporal_types: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
     for (key, inference) in evidence {
-        let inferred_type: &'static str = match inference.column_type {
+        let inferred_type: &'static str = match inference.column_type.storage() {
             ValueType::DbDate => "DbDate",
             ValueType::DbDateTime => "DbDateTime",
             _ => continue,

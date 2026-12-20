@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::AnalysisTarget;
-use marmot::{FileConfig, discovery, emit, views};
+use marmot::{FileConfig, Target, discovery, emit, views};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -54,17 +54,26 @@ impl Cache {
         input.add(identity.as_bytes());
         input.add(format!("{target:?}{config:?}").as_bytes());
         input.optional_file(config_path)?;
-        for path in marmot::value_sets::input_paths(&target.config.source_root)? {
+        let source = &target.config.source_root;
+        let language = target.config.target;
+        for path in marmot::value_sets::input_paths_for(source, language)? {
             input.optional_file(&path)?;
         }
-        for path in marmot::scoped_ids::input_paths(&target.config.source_root)? {
-            input.optional_file(&path)?;
+        match language {
+            Target::Rust => {
+                for path in marmot::scoped_ids::input_paths(source)? {
+                    input.optional_file(&path)?;
+                }
+            }
+            Target::TypeScript => {
+                input.optional_file(&marmot::column_types::declaration_path(source))?;
+            }
         }
-        for file in discovery::discover_sql_files(&target.config.source_root)? {
+        for file in discovery::discover_sql_files_for(source, language)? {
             input.file(&file.path)?;
             input.add(
                 file.path
-                    .with_extension("rs")
+                    .with_extension(discovery::companion_extension(language))
                     .as_os_str()
                     .as_encoded_bytes(),
             );
