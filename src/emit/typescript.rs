@@ -16,8 +16,6 @@ use crate::model::{
     clean_identifier, is_rust_reserved_word,
 };
 
-pub(super) const SHARED_FILES: [&str; 3] = ["marmot.ts", "value_sets.ts", "temporal.ts"];
-
 const LINE_WIDTH: usize = 100;
 const MARMOT_TS: &str = include_str!("typescript/marmot.ts");
 const TEMPORAL_TS: &str = include_str!("typescript/temporal.ts");

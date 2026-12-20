@@ -143,6 +143,7 @@ fn typescript_generation_tracks_declarations_and_owner_inputs() {
     fs::remove_file(types).unwrap();
     assert!(!fixture.run(&[]).contains("Skipped"));
     assert!(!shared.join("value_sets.ts").exists());
+    assert!(fixture.run(&[]).contains("Skipped"));
 
     let nested = fixture.file("src/nested");
     fs::create_dir(&nested).unwrap();
@@ -151,9 +152,35 @@ fn typescript_generation_tracks_declarations_and_owner_inputs() {
     fs::write(nested.join("items.ts"), "").unwrap();
     let nested_binding = nested.join("items.generated.ts");
     fs::write(&nested_binding, "child binding").unwrap();
-    let manual = shared.join("notes.ts");
+    let nested_output = shared.join("another_owner");
+    fs::create_dir(&nested_output).unwrap();
+    fs::write(nested_output.join("marmot.toml"), "[tools.marmot]\n").unwrap();
+    let other_output = nested_output.join("child.generated.ts");
+    fs::write(&other_output, "child output").unwrap();
+    let manual = fixture.file("src/notes.ts");
     fs::write(&manual, "handwritten module").unwrap();
-    assert!(!fixture.run(&["--force"]).contains("Skipped"));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&manual, shared.join("linked-file.ts")).unwrap();
+        std::os::unix::fs::symlink(&nested, shared.join("linked-directory")).unwrap();
+    }
+    assert!(fixture.run(&[]).contains("Skipped"));
+    fixture.run(&["--check"]);
+
+    let obsolete = shared.join("notes.ts");
+    let obsolete_subfolder = shared.join("obsolete");
+    fs::create_dir(&obsolete_subfolder).unwrap();
+    fs::write(&obsolete, "stale output").unwrap();
+    let obsolete_binding = obsolete_subfolder.join("legacy.ts");
+    fs::write(&obsolete_binding, "stale nested output").unwrap();
+    let stale = fixture.generate(&["--check"]);
+    assert!(!stale.status.success());
+    let diagnostics = String::from_utf8_lossy(&stale.stderr);
+    assert!(diagnostics.contains("notes.ts"), "{diagnostics}");
+    assert!(diagnostics.contains("legacy.ts"), "{diagnostics}");
+    assert!(obsolete.is_file() && obsolete_binding.is_file());
+    assert!(!fixture.run(&[]).contains("Skipped"));
+    assert!(!obsolete.exists() && !obsolete_subfolder.exists());
     fixture.run(&["--check"]);
 
     fs::remove_file(companion).unwrap();
@@ -165,8 +192,14 @@ fn typescript_generation_tracks_declarations_and_owner_inputs() {
     assert!(!binding.exists());
     assert!(!shared.join("marmot.ts").exists());
     assert_eq!(fs::read_to_string(nested_binding).unwrap(), "child binding");
+    assert_eq!(fs::read_to_string(other_output).unwrap(), "child output");
     assert_eq!(fs::read_to_string(manual).unwrap(), "handwritten module");
     assert_eq!(fs::read(rust).unwrap(), rust_output);
+    #[cfg(unix)]
+    {
+        assert!(shared.join("linked-file.ts").is_symlink());
+        assert!(shared.join("linked-directory").is_symlink());
+    }
 }
 
 #[test]

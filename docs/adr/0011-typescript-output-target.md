@@ -10,10 +10,12 @@ default. Both targets consume the query model in
 Each `NAME.sql` paired with `NAME.ts` gets `NAME.generated.ts` beside it.
 Marmot skips nested owners with their own `marmot.toml`. The shared output
 folder holds `marmot.ts`, `value_sets.ts` and `temporal.ts` when needed.
-Marmot manages those filenames in that folder and reserves the
-`.generated.ts` suffix for adjacent bindings. `generate --check` compares
-the output and reports stale files without publishing changes. Handwritten
-TypeScript imports the bindings directly.
+Keep handwritten TypeScript outside the shared output folder. Marmot owns
+every `.ts` file in that folder and its subfolders. It also owns adjacent
+`.generated.ts` files under the source root. Both scans skip nested owners
+and symlinks. `generate --check` reports stale files without publishing
+changes. `generate` removes stale output. Handwritten TypeScript imports
+the bindings directly.
 
 ## Connections and results
 

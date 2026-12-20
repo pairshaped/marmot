@@ -129,7 +129,10 @@ for connection interfaces, branded column types and output ownership.
 
 `output` names the shared output folder, not the place query bindings go. Marmot
 writes each query file's bindings beside the SQL (see
-[Generated bindings](#generated-bindings)). The shared folder holds disposable
+[Generated bindings](#generated-bindings)). Dedicate the shared folder to
+generated output. Marmot owns `.rs` files recursively for the Rust target and
+`.ts` files recursively for TypeScript. Both scans skip nested owners and
+symlinks. For Rust, the shared folder holds disposable
 `views.sql`, the temporal module and its fixed declaration when configured, and
 `value_sets.rs` when the owner declares column value sets, and `scoped_ids.rs`
 when the owner defines scoped IDs.

@@ -20,15 +20,22 @@ pub fn output_paths(config: &Config, project: &Project) -> BTreeSet<PathBuf> {
     }
 }
 
-/// Adjacent bindings and shared artifacts that belong to this target.
+/// Manage adjacent bindings and every file of the target language under the
+/// shared output folder, excluding nested owners and symlinks.
 pub fn managed_files(config: &Config) -> Result<BTreeSet<PathBuf>> {
     let mut managed = BTreeSet::new();
-    let adjacent_suffix = format!(".generated.{}", companion_extension(config.target));
-    for (root, adjacent_only) in [(&config.source_root, true), (&config.output, false)] {
+    let extension = companion_extension(config.target);
+    let adjacent_suffix = format!(".generated.{extension}");
+    let output_suffix = format!(".{extension}");
+    for (root, suffix) in [
+        (&config.source_root, adjacent_suffix),
+        (&config.output, output_suffix),
+    ] {
         if !root.exists() {
             continue;
         }
         for entry in walkdir::WalkDir::new(root)
+            .follow_root_links(false)
             .into_iter()
             .filter_entry(|entry| {
                 entry.depth() == 0
@@ -40,18 +47,8 @@ pub fn managed_files(config: &Config) -> Result<BTreeSet<PathBuf>> {
                 path: root.to_path_buf(),
                 source,
             })?;
-            let name = entry.file_name().to_string_lossy();
-            let owned = if adjacent_only {
-                name.ends_with(&adjacent_suffix)
-            } else {
-                match config.target {
-                    Target::Rust => name.ends_with(".rs"),
-                    Target::TypeScript => {
-                        entry.depth() == 1 && typescript::SHARED_FILES.contains(&name.as_ref())
-                    }
-                }
-            };
-            if entry.file_type().is_file() && owned {
+            if entry.file_type().is_file() && entry.file_name().to_string_lossy().ends_with(&suffix)
+            {
                 managed.insert(entry.path().to_path_buf());
             }
         }
