@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/../../.." && pwd -P)"
+compiler="$root/apps/curling/platform/node_modules/.bin/tsc"
+if [[ ! -x "$compiler" ]]; then
+    printf 'Missing the workspace TypeScript compiler at %s\n' "$compiler" >&2
+    exit 1
+fi
+if ! command -v bun >/dev/null; then
+    printf 'Bun is required for the TypeScript SQLite fixture.\n' >&2
+    exit 1
+fi
+
+marmot="$(
+    cd "$root"
+    bin/cargo build --offline --locked -p marmot --bin marmot --message-format=json-render-diagnostics |
+        bun -e '
+          const artifacts = (await Bun.stdin.text()).split("\n").filter(Boolean)
+            .map((line) => JSON.parse(line))
+            .filter((row) => row.reason === "compiler-artifact" && row.target.name === "marmot" && row.executable);
+          if (artifacts.length !== 1) throw new Error("Cargo did not report one Marmot executable");
+          console.log(artifacts[0].executable);
+        '
+)"
+
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/marmot-inferred-typescript.XXXXXX")"
+trap 'rm -rf -- "$scratch"' EXIT
+cp "$root/crates/marmot/tests/fixtures/inferred-typescript/"* "$scratch/"
+cd "$scratch"
+bun -e '
+  import { Database } from "bun:sqlite";
+  const db = new Database("fixture.sqlite");
+  db.exec(await Bun.file("schema.sql").text());
+  db.close();
+'
+"$marmot" generate --database "$scratch/fixture.sqlite"
+"$compiler" --noEmit --strict --exactOptionalPropertyTypes --noUncheckedIndexedAccess \
+    --allowImportingTsExtensions --module preserve --moduleResolution bundler --target es2022 notices.ts
+bun run runtime.mjs
