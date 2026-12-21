@@ -1,6 +1,9 @@
+mod cardinality;
+
 use std::collections::BTreeMap;
 
 use crate::sqlite::tokenize::Token;
+pub(crate) use cardinality::{CardinalityEvidence, cardinality_evidence};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableRef {

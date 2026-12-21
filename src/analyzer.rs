@@ -1,3 +1,4 @@
+mod cardinality;
 mod value_sets;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -11,7 +12,7 @@ use crate::discovery::discover_sql_files_for;
 use crate::error::{Error, Result};
 use crate::model::{
     Column, ColumnChoice, ColumnSubstitution, ConnectionAccess, Parameter, Project, Query,
-    ReturnType, ValueType, sanitize_identifier,
+    ReturnType, ScalarCardinality, ValueType, sanitize_identifier,
 };
 use crate::sql_text::validate_sql;
 use crate::sqlite::blocks::parse_sql_blocks;
@@ -119,6 +120,22 @@ pub fn analyze_project_snapshot(
         })?;
 
         for block in blocks {
+            let inferred = block.scalar_cardinality == Some(ScalarCardinality::Inferred);
+            let invalid_cardinality = |reason| Error::InvalidSqlBlock {
+                path: file.path.clone(),
+                reason: crate::sqlite::blocks::SqlBlockError::InvalidCardinality { reason },
+            };
+            if inferred
+                && (block.scope.produces.is_some()
+                    || !block.scope.consumes.is_empty()
+                    || block.emit_batch
+                    || block.column_substitution.is_some())
+            {
+                return Err(invalid_cardinality(format!(
+                    "{} cannot infer cardinality with scoped IDs, a batch or column substitution",
+                    block.function_name
+                )));
+            }
             if config.target == Target::TypeScript {
                 let directive = if block.scope.produces.is_some() {
                     Some("`-- produces:` (scoped IDs)")
@@ -202,15 +219,28 @@ pub fn analyze_project_snapshot(
                 });
             }
 
-            if block.scalar_cardinality.is_some()
+            if inferred {
+                let proven = first.connection_access == ConnectionAccess::Read
+                    && first.return_type == ReturnType::Rows
+                    && cardinality::proves_at_most_one(conn, &first.sql).map_err(|error| {
+                        invalid_cardinality(format!(
+                            "{} could not read unique key metadata: {error}",
+                            block.function_name
+                        ))
+                    })?;
+                if !proven {
+                    return Err(invalid_cardinality(format!(
+                        "{} needs a SELECT with an outer literal LIMIT 1 or equality on a complete primary or unique key with compatible comparisons",
+                        block.function_name
+                    )));
+                }
+            } else if block.scalar_cardinality.is_some()
                 && (!matches!(first.return_type, ReturnType::Rows) || first.columns.len() != 1)
             {
-                return Err(Error::InvalidSqlBlock {
-                    path: file.path.clone(),
-                    reason: crate::sqlite::blocks::SqlBlockError::InvalidCardinality {
-                        reason: format!("{} must return exactly one column", block.function_name),
-                    },
-                });
+                return Err(invalid_cardinality(format!(
+                    "{} must return exactly one column",
+                    block.function_name
+                )));
             }
 
             let mut query = Query {

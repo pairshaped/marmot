@@ -760,7 +760,12 @@ fn generated_function_names_for(query: &Query) -> Vec<String> {
     if !scalar || query.scalar_cardinality != ScalarCardinality::One {
         names.push(query.name.clone());
     }
-    if scalar && query.scalar_cardinality != ScalarCardinality::Many {
+    if scalar
+        && matches!(
+            query.scalar_cardinality,
+            ScalarCardinality::One | ScalarCardinality::Both
+        )
+    {
         names.push(format!("{}_one", query.name));
     }
     if supports_batch_helper(query) {
@@ -929,6 +934,20 @@ fn render_select(
          pub struct {row_type} {{\n{fields}}}\n\n"
     );
 
+    if query.scalar_cardinality == ScalarCardinality::Inferred {
+        return format!(
+            "{struct_definition}\
+             pub fn {name}({connection_param}{params}) -> Result<Option<{row_type}>> {{\n\
+                 let mut stmt = conn.prepare_cached({sql_expression})?;\n\
+                 rusqlite::OptionalExtension::optional(stmt.query_one({bindings}, |row| {{\n\
+                     Ok({row_type} {{\n{row_fields}        }})\n\
+                 }}))\n\
+             }}\n",
+            name = query.name,
+            connection_param = render_connection_param(query),
+        );
+    }
+
     format!(
         "{struct_definition}\
          pub fn {name}({connection_param}{params}) -> Result<Vec<{row_type}>> {{\n\
@@ -958,6 +977,15 @@ fn render_scalar_select(
     let bindings = render_bindings(query, lowered);
     let connection_param = render_connection_param(query);
     let connection_binding = render_connection_binding(query);
+    if query.scalar_cardinality == ScalarCardinality::Inferred {
+        return format!(
+            "pub fn {name}({connection_param}{params}) -> Result<Option<{rust_type}>> {{\n\
+                 let mut stmt = conn.prepare_cached({sql_expression})?;\n\
+                 rusqlite::OptionalExtension::optional(stmt.query_one({bindings}, |row| {row_get}))\n\
+             }}\n",
+            name = query.name,
+        );
+    }
     let mut output = String::new();
     if query.scalar_cardinality != ScalarCardinality::One {
         output.push_str(&format!(

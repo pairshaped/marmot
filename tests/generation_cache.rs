@@ -203,6 +203,35 @@ fn typescript_generation_tracks_declarations_and_owner_inputs() {
 }
 
 #[test]
+fn losing_a_unique_index_invalidates_the_cached_cardinality_proof() {
+    let fixture = Fixture::new();
+    let conn = rusqlite::Connection::open(fixture.file("db/app.sqlite")).unwrap();
+    conn.execute_batch("CREATE UNIQUE INDEX unique_item_name ON items(name);")
+        .unwrap();
+    fs::write(
+        fixture.file("src/items.sql"),
+        "-- func: find_item\n-- cardinality: inferred\nSELECT id FROM items WHERE name = @name",
+    )
+    .unwrap();
+    fixture.run(&[]);
+    assert!(fixture.run(&[]).contains("Skipped"));
+    let binding = fixture.file("src/items.generated.rs");
+    let prior = fs::read(&binding).unwrap();
+
+    conn.execute_batch("DROP INDEX unique_item_name;").unwrap();
+    for flags in [&[][..], &["--check"][..]] {
+        let result = fixture.generate(flags);
+        assert!(!result.status.success());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            error.contains("find_item") && error.contains("complete primary or unique key"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&binding).unwrap(), prior);
+    }
+}
+
+#[test]
 fn each_input_class_invalidates_a_warm_receipt() {
     for change in [
         "sql",

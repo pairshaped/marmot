@@ -1,0 +1,4 @@
+[tools.marmot]
+target = "typescript"
+source_root = "."
+output = "generated"

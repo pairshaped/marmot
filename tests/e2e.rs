@@ -61,6 +61,59 @@ fn write_sql_file(module_path: &Path, file_name: &str, sql: impl AsRef<str>) {
 }
 
 #[test]
+fn inferred_cardinality_requires_a_proof_for_an_ordinary_select() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("fixture.sqlite");
+    open_fixture_database(&database)
+        .execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);")
+        .unwrap();
+    let source_root = dir.path().join("src");
+    let module = source_root.join("items.rs");
+    let config = Config {
+        database,
+        output: source_root.join("generated/sql"),
+        source_root,
+        target: Target::Rust,
+        check: false,
+        temporal: Default::default(),
+    };
+    for (sql, should_prove) in [
+        ("SELECT id, label FROM items WHERE id = @id", true),
+        ("SELECT label FROM items WHERE id = @id", true),
+        ("SELECT label FROM items ORDER BY id LIMIT 1", true),
+        ("SELECT id, label FROM items", false),
+        ("SELECT id FROM items LIMIT 1, 2", false),
+        ("DELETE FROM items WHERE id = @id RETURNING id", false),
+        ("PRAGMA table_info(items)", false),
+        (
+            "-- consumes: id = inventory::scoped_ids::ScopedItemId\nSELECT label FROM items WHERE id = @id",
+            false,
+        ),
+        (
+            "-- produces: id = inventory::scoped_ids::ScopedItemId\nSELECT id FROM items LIMIT 1",
+            false,
+        ),
+    ] {
+        let _ = fs::remove_file(module.with_extension("sql"));
+        write_sql_file(
+            &module,
+            "lookup.sql",
+            format!("-- cardinality: inferred\n{sql}"),
+        );
+        let result = analyze_project(&config);
+        if should_prove {
+            assert_eq!(result.unwrap().queries[0].name, "lookup", "{sql}");
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("lookup") && error.contains("cardinality"),
+                "{sql}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
 fn analyzes_and_emits_multiple_colocated_sql_modules() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("app.sqlite3");
@@ -1988,6 +2041,62 @@ columns = ["notices.status", "notices.previous"]
         temporal: Default::default(),
     };
     (dir, config)
+}
+
+#[test]
+fn inferred_rust_bindings_distinguish_missing_null_value_and_invalid_results() {
+    let (dir, config) =
+        value_set_fixture("-- cardinality: inferred\nSELECT previous FROM notices WHERE id = @id");
+    write_sql_file(
+        &config.source_root.join("notices.rs"),
+        "find_notice.sql",
+        "-- cardinality: inferred\nSELECT id, status FROM notices WHERE id = @id",
+    );
+    emit_project(&config, &analyze_project(&config).unwrap()).unwrap();
+    write_cargo_manifest(dir.path().join("Cargo.toml"), "[package]\nname='marmot-inferred-runtime'\nversion='0.0.0'\nedition='2024'\n[workspace]\n[dependencies]\nrusqlite={}\n").unwrap();
+    fs::write(config.source_root.join("lib.rs"), r#"
+#[path = "generated/sql/value_sets.rs"]
+mod value_sets;
+#[path = "notices.generated.rs"]
+mod queries;
+
+#[test]
+fn optional_rows() {
+    use crate::queries::*;
+    use crate::value_sets::NoticeStatus;
+    use rusqlite::{Connection, Error};
+
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("
+        CREATE TABLE notices (id INTEGER PRIMARY KEY, status TEXT NOT NULL, previous TEXT);
+        INSERT INTO notices VALUES (1, 'draft', NULL), (2, 'published', 'draft'), (3, 'invalid', 'invalid');
+    ").unwrap();
+    let missing: Option<Option<NoticeStatus>> = query(&conn, QueryParams { id: 99 }).unwrap();
+    assert_eq!(missing, None);
+    assert_eq!(query(&conn, QueryParams { id: 1 }).unwrap(), Some(None));
+    assert_eq!(query(&conn, QueryParams { id: 2 }).unwrap(), Some(Some(NoticeStatus::Draft)));
+    assert!(matches!(query(&conn, QueryParams { id: 3 }), Err(Error::FromSqlConversionFailure(..))));
+    let row: Option<FindNoticeRow> = find_notice(&conn, FindNoticeParams { id: 2 }).unwrap();
+    assert_eq!(row.unwrap().status, NoticeStatus::Published);
+    assert_eq!(find_notice(&conn, FindNoticeParams { id: 99 }).unwrap(), None);
+
+    let stale = Connection::open_in_memory().unwrap();
+    stale.execute_batch("
+        CREATE TABLE notices (id INTEGER, status TEXT NOT NULL, previous TEXT);
+        INSERT INTO notices VALUES (1, 'draft', NULL), (1, 'published', 'draft');
+    ").unwrap();
+    assert_eq!(query(&stale, QueryParams { id: 1 }), Err(Error::QueryReturnedMoreThanOneRow));
+    assert_eq!(find_notice(&stale, FindNoticeParams { id: 1 }), Err(Error::QueryReturnedMoreThanOneRow));
+}
+"#).unwrap();
+    let run = isolated_cargo(dir.path(), &["test", "--offline", "--lib"])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
 }
 
 #[test]

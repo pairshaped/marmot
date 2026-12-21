@@ -281,7 +281,12 @@ pub(super) fn render_project(
             return Err(unsupported("`-- produces:`", query));
         }
         let mut names = vec![query.name.clone()];
-        if is_scalar(query) && query.scalar_cardinality != ScalarCardinality::Many {
+        if is_scalar(query)
+            && matches!(
+                query.scalar_cardinality,
+                ScalarCardinality::One | ScalarCardinality::Both
+            )
+        {
             names.push(format!("{}_one", query.name));
         }
         for name in names {
@@ -807,6 +812,17 @@ fn render_query(
 
     let scalar = is_scalar(query);
     let many_name = function_name(&query.name);
+    if query.scalar_cardinality == ScalarCardinality::Inferred {
+        names.claim(&many_name, &owner);
+        names.claim("globalThis", "JavaScript global");
+        output.push_str(&signature(&many_name, &format!("{row_type} | undefined")));
+        values_call(&mut output);
+        let error = string_literal(&format!("{}: expected at most one row", query.name));
+        output.push_str(&format!(
+            "  if (rows.length > 1) {{\n    throw new globalThis.Error({error});\n  }}\n  const [row] = rows;\n  return row === undefined ? undefined : {decoder_fn}(row);\n}}\n"
+        ));
+        return output;
+    }
     if !scalar || query.scalar_cardinality != ScalarCardinality::One {
         names.claim(&many_name, &owner);
         output.push_str(&signature(&many_name, &array_of(&row_type)));

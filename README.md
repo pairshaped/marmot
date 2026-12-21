@@ -341,6 +341,27 @@ require exactly one result column. They also work on single-column mutations wit
 annotation selects generated functions without changing SQL or result handling.
 `_one` still uses `query_row`, including its error when no row is returned.
 
+### Inferred cardinality
+
+Use `-- cardinality: inferred` on a SELECT to request one optional result under
+the SQL function's usual name. It works with both single columns and rows.
+
+```sql
+-- func: find_item
+-- cardinality: inferred
+SELECT id, name FROM items WHERE id = @id;
+```
+
+Use a trailing outer `LIMIT 1` or constrain a complete unique key to fixed
+parameters or literals. The key proof requires one ordinary main table and
+a conjunction of bare-column equalities with matching collations. If the
+proof stops holding, generation fails and names the query.
+
+Rust returns `Result<Option<T>>`. For a nullable scalar, `None` means no row
+and `Some(None)` means SQL NULL. TypeScript uses `undefined` for no row and
+`null` for SQL NULL. Both bindings report an error on a second row. See
+[ADR 0002](docs/adr/0002-query-model-and-emitters.md).
+
 ### Prepared mutation batches
 
 Add `-- batch` inside a parameterized mutation block to emit its `_batch`

@@ -134,9 +134,10 @@ pub fn parse_sql_blocks(sql: &str) -> std::result::Result<Vec<SqlBlock>, SqlBloc
                 "many" => ScalarCardinality::Many,
                 "one" => ScalarCardinality::One,
                 "both" => ScalarCardinality::Both,
+                "inferred" => ScalarCardinality::Inferred,
                 _ => {
                     return Err(SqlBlockError::InvalidCardinality {
-                        reason: "expected many, one or both".into(),
+                        reason: "expected many, one, both or inferred".into(),
                     });
                 }
             });
@@ -152,7 +153,7 @@ pub fn parse_sql_blocks(sql: &str) -> std::result::Result<Vec<SqlBlock>, SqlBloc
             })
         }) {
             return Err(SqlBlockError::InvalidCardinality {
-                reason: "use `-- cardinality: many`, `one` or `both`".into(),
+                reason: "use `-- cardinality: many`, `one`, `both` or `inferred`".into(),
             });
         }
 
@@ -416,6 +417,7 @@ mod tests {
             ("many", ScalarCardinality::Many),
             ("one", ScalarCardinality::One),
             ("both", ScalarCardinality::Both),
+            ("inferred", ScalarCardinality::Inferred),
         ] {
             let source = format!(
                 "-- func: find\n-- cardinality: {value}\nselect 1;\n-- func: other\nselect 2"

@@ -92,6 +92,8 @@ pub enum ScalarCardinality {
     Many,
     One,
     Both,
+    /// A SELECT proved to return at most one row, including multi-column results.
+    Inferred,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

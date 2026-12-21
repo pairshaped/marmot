@@ -1,0 +1,4 @@
+[types.NoticeId]
+module = "./brands.ts"
+parse = "noticeId"
+columns = ["notices.id"]

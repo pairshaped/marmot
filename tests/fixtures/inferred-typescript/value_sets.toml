@@ -1,0 +1,3 @@
+[sets.NoticeStatus]
+values = ["draft", "published"]
+columns = ["notices.status", "notices.previous"]

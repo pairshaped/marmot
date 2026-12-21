@@ -30,6 +30,10 @@ The analyzer owns source discovery, SQL loading, SQLite introspection, source pa
 
 Emitters consume a language-neutral query model. They should not inspect SQLite directly.
 
+A SELECT can opt in with `-- cardinality: inferred`. The analyzer must prove that the query returns at most one row from an outer literal `LIMIT 1` or equality on a complete primary or unique key with compatible SQLite comparison rules. If the proof fails, generation fails for that query. Unannotated queries keep their list results. The existing `many`, `one` and `both` directives, scoped IDs and mutations keep their contracts.
+
+Both emitters use the same proof. Rust returns `Result<Option<T>>` and TypeScript returns `T | undefined`. A missing row differs from a row containing SQL NULL. Both bindings report an error on a second row so a schema mismatch cannot silently discard data.
+
 The analyzer should use direct SQLite introspection as its foundation. When SQLite does not expose enough metadata, the analyzer should use parsed SQL structure to recover query facts. The parser should model statement skeletons for `SELECT`, `INSERT`, `UPDATE`, and `DELETE`: table bindings, aliases, CTE definitions, source and target tables, clause boundaries, and returning clauses. Expression internals can stay in targeted inference code until a deeper expression model earns its shape.
 
 Analyzer inference also owns CTE-derived schema, nullability overrides, and expression-derived parameter and result types.
