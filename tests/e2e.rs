@@ -114,6 +114,67 @@ fn inferred_cardinality_requires_a_proof_for_an_ordinary_select() {
 }
 
 #[test]
+fn inferred_cardinality_distinguishes_clock_literals_from_named_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("fixture.sqlite");
+    let conn = open_fixture_database(&database);
+    conn.execute_batch(
+        r#"CREATE TABLE events (
+             id INTEGER PRIMARY KEY, "current_date" TEXT UNIQUE, "current_time" TEXT UNIQUE,
+             "current_timestamp" TEXT UNIQUE, "null" TEXT UNIQUE, "true" INTEGER UNIQUE, "false" INTEGER UNIQUE
+           );
+           INSERT INTO events VALUES
+             (1, '2000-01-01', '01:00:00', '2000-01-01 01:00:00', 'first', 0, 1),
+             (2, '2000-01-02', '02:00:00', '2000-01-02 02:00:00', 'second', 1, 0);"#,
+    ).unwrap();
+    let source_root = dir.path().join("src");
+    fs::create_dir(&source_root).unwrap();
+    fs::write(source_root.join("events.rs"), "").unwrap();
+    let companion = source_root.join("events.sql");
+    let config = Config {
+        database,
+        output: source_root.join("generated/sql"),
+        source_root,
+        target: Target::Rust,
+        check: false,
+        temporal: Default::default(),
+    };
+    let analyze = |predicate: &str| {
+        fs::write(
+            &companion,
+            format!("-- func: find_event\n-- cardinality: inferred\nSELECT e.id FROM events AS e WHERE {predicate};"),
+        ).unwrap();
+        analyze_project(&config)
+    };
+
+    for clock in ["current_date", "CURRENT_TIME", "Current_Timestamp"] {
+        // Both clock expressions use the same SQLite step. No sampled wall clock.
+        let count: i64 = conn
+            .query_row(
+                &format!("SELECT count(*) FROM events WHERE {clock} = (SELECT {clock})"),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2, "{clock}");
+        for predicate in [format!("{clock} = @clock"), format!("@clock = ({clock})")] {
+            let error = analyze(&predicate).unwrap_err().to_string();
+            assert!(
+                error.contains("find_event") && error.contains("complete primary or unique key"),
+                "{error}"
+            );
+        }
+        analyze(&format!("\"{clock}\" = @clock")).unwrap();
+        analyze(&format!("e.\"{clock}\" = @clock")).unwrap();
+    }
+
+    assert!(analyze("NULL = @value").is_err());
+    for predicate in ["\"null\" = @value", "id = @id", "true = 0", "false = 1"] {
+        analyze(predicate).unwrap();
+    }
+}
+
+#[test]
 fn analyzes_and_emits_multiple_colocated_sql_modules() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("app.sqlite3");

@@ -113,6 +113,15 @@ fn unparenthesized(mut tokens: &[Token]) -> &[Token] {
 
 fn column_name<'a>(tokens: &'a [Token], qualifier: &str) -> Option<&'a str> {
     match tokens {
+        // These bare words are always literals, even if a column uses that name.
+        // TRUE and FALSE instead resolve to existing columns before becoming literals.
+        [column]
+            if ["NULL", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP"]
+                .iter()
+                .any(|literal| token_is_word(column, literal)) =>
+        {
+            None
+        }
         [column] => identifier_from_token(column),
         [table, Token::Dot, column]
             if identifier_from_token(table)?.eq_ignore_ascii_case(qualifier) =>
