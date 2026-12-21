@@ -39,8 +39,9 @@ count. Parameters use a readonly object and bind in dense slot order as in
 
 Generated decoders read by column position and throw `MarmotDecodeError` when
 a value fails its check. Integers must be JavaScript safe integers. Boolean
-columns decode SQLite 0 and 1. Nullable columns use `null`. Single-column
-queries return arrays by default. Explicit `one` returns the first value and
+columns decode SQLite 0 and 1. Nullable columns use `null`. SELECTs follow
+the cardinality rules in [ADR 0002](0002-query-model-and-emitters.md).
+Explicit `one` returns the first value and
 throws when there is no row. `both` also emits the array function.
 
 ## Column declarations

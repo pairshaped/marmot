@@ -73,6 +73,20 @@ impl std::fmt::Display for SqlBlockError {
 }
 
 pub fn parse_sql_blocks(sql: &str) -> std::result::Result<Vec<SqlBlock>, SqlBlockError> {
+    parse_blocks(sql, false)
+}
+
+/// Statement checks read older source trees and only use the SQL, not the binding shape.
+pub(crate) fn parse_sql_blocks_for_checks(
+    sql: &str,
+) -> std::result::Result<Vec<SqlBlock>, SqlBlockError> {
+    parse_blocks(sql, true)
+}
+
+fn parse_blocks(
+    sql: &str,
+    allow_retired_inferred: bool,
+) -> std::result::Result<Vec<SqlBlock>, SqlBlockError> {
     let mut blocks = Vec::new();
     let mut current_name: Option<String> = None;
     let mut current_sql = String::new();
@@ -134,10 +148,15 @@ pub fn parse_sql_blocks(sql: &str) -> std::result::Result<Vec<SqlBlock>, SqlBloc
                 "many" => ScalarCardinality::Many,
                 "one" => ScalarCardinality::One,
                 "both" => ScalarCardinality::Both,
-                "inferred" => ScalarCardinality::Inferred,
+                "inferred" if allow_retired_inferred => ScalarCardinality::Inferred,
+                "inferred" => {
+                    return Err(SqlBlockError::InvalidCardinality {
+                        reason: "`inferred` is retired. Remove the directive to let Marmot infer the result".into(),
+                    });
+                }
                 _ => {
                     return Err(SqlBlockError::InvalidCardinality {
-                        reason: "expected many, one, both or inferred".into(),
+                        reason: "expected many, one or both".into(),
                     });
                 }
             });
@@ -153,7 +172,7 @@ pub fn parse_sql_blocks(sql: &str) -> std::result::Result<Vec<SqlBlock>, SqlBloc
             })
         }) {
             return Err(SqlBlockError::InvalidCardinality {
-                reason: "use `-- cardinality: many`, `one`, `both` or `inferred`".into(),
+                reason: "use `-- cardinality: many`, `one` or `both`".into(),
             });
         }
 
@@ -417,7 +436,6 @@ mod tests {
             ("many", ScalarCardinality::Many),
             ("one", ScalarCardinality::One),
             ("both", ScalarCardinality::Both),
-            ("inferred", ScalarCardinality::Inferred),
         ] {
             let source = format!(
                 "-- func: find\n-- cardinality: {value}\nselect 1;\n-- func: other\nselect 2"
@@ -442,6 +460,14 @@ mod tests {
                 "{source}"
             );
         }
+    }
+
+    #[test]
+    fn generation_parser_reports_retired_inferred_directive() {
+        let error = parse_sql_blocks("-- func: find\n-- cardinality: inferred\nselect 1")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("`inferred` is retired"), "{error}");
     }
 
     #[test]

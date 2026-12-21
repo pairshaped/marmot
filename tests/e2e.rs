@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use marmot::model::ConnectionAccess;
+use marmot::model::{ConnectionAccess, ScalarCardinality};
 use marmot::{Config, Error, Target, analyze_project, emit_project};
 use rusqlite::Connection;
 
@@ -61,7 +61,7 @@ fn write_sql_file(module_path: &Path, file_name: &str, sql: impl AsRef<str>) {
 }
 
 #[test]
-fn inferred_cardinality_requires_a_proof_for_an_ordinary_select() {
+fn unannotated_selects_use_the_shared_cardinality_proof() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("fixture.sqlite");
     open_fixture_database(&database)
@@ -77,39 +77,31 @@ fn inferred_cardinality_requires_a_proof_for_an_ordinary_select() {
         check: false,
         temporal: Default::default(),
     };
-    for (sql, should_prove) in [
-        ("SELECT id, label FROM items WHERE id = @id", true),
-        ("SELECT label FROM items WHERE id = @id", true),
-        ("SELECT label FROM items ORDER BY id LIMIT 1", true),
-        ("SELECT id, label FROM items", false),
-        ("SELECT id FROM items LIMIT 1, 2", false),
-        ("DELETE FROM items WHERE id = @id RETURNING id", false),
-        ("PRAGMA table_info(items)", false),
+    use ScalarCardinality::{Both, Inferred, Many, One};
+    for (sql, expected) in [
+        ("SELECT id, label FROM items WHERE id = @id", Inferred),
+        ("SELECT label FROM items ORDER BY id LIMIT 1", Inferred),
+        ("SELECT id, label FROM items", Many),
+        ("SELECT id FROM items LIMIT 1, 2", Many),
+        ("DELETE FROM items WHERE id = @id RETURNING id", Many),
+        ("PRAGMA table_info(items)", Many),
         (
-            "-- consumes: id = inventory::scoped_ids::ScopedItemId\nSELECT label FROM items WHERE id = @id",
-            false,
+            "-- cardinality: many\nSELECT id FROM items WHERE id = @id",
+            Many,
         ),
         (
-            "-- produces: id = inventory::scoped_ids::ScopedItemId\nSELECT id FROM items LIMIT 1",
-            false,
+            "-- cardinality: one\nSELECT id FROM items WHERE id = @id",
+            One,
+        ),
+        (
+            "-- cardinality: both\nSELECT id FROM items WHERE id = @id",
+            Both,
         ),
     ] {
         let _ = fs::remove_file(module.with_extension("sql"));
-        write_sql_file(
-            &module,
-            "lookup.sql",
-            format!("-- cardinality: inferred\n{sql}"),
-        );
-        let result = analyze_project(&config);
-        if should_prove {
-            assert_eq!(result.unwrap().queries[0].name, "lookup", "{sql}");
-        } else {
-            let error = result.unwrap_err().to_string();
-            assert!(
-                error.contains("lookup") && error.contains("cardinality"),
-                "{sql}: {error}"
-            );
-        }
+        write_sql_file(&module, "lookup.sql", sql);
+        let project = analyze_project(&config).unwrap_or_else(|err| panic!("{sql}: {err}"));
+        assert_eq!(project.queries[0].scalar_cardinality, expected, "{sql}");
     }
 }
 
@@ -142,9 +134,10 @@ fn inferred_cardinality_distinguishes_clock_literals_from_named_columns() {
     let analyze = |predicate: &str| {
         fs::write(
             &companion,
-            format!("-- func: find_event\n-- cardinality: inferred\nSELECT e.id FROM events AS e WHERE {predicate};"),
-        ).unwrap();
-        analyze_project(&config)
+            format!("-- func: find_event\nSELECT e.id FROM events AS e WHERE {predicate};"),
+        )
+        .unwrap();
+        analyze_project(&config).unwrap().queries[0].scalar_cardinality
     };
 
     for clock in ["current_date", "CURRENT_TIME", "Current_Timestamp"] {
@@ -158,19 +151,27 @@ fn inferred_cardinality_distinguishes_clock_literals_from_named_columns() {
             .unwrap();
         assert_eq!(count, 2, "{clock}");
         for predicate in [format!("{clock} = @clock"), format!("@clock = ({clock})")] {
-            let error = analyze(&predicate).unwrap_err().to_string();
-            assert!(
-                error.contains("find_event") && error.contains("complete primary or unique key"),
-                "{error}"
+            assert_eq!(analyze(&predicate), ScalarCardinality::Many, "{predicate}");
+        }
+        for predicate in [
+            format!("\"{clock}\" = @clock"),
+            format!("e.\"{clock}\" = @clock"),
+        ] {
+            assert_eq!(
+                analyze(&predicate),
+                ScalarCardinality::Inferred,
+                "{predicate}"
             );
         }
-        analyze(&format!("\"{clock}\" = @clock")).unwrap();
-        analyze(&format!("e.\"{clock}\" = @clock")).unwrap();
     }
 
-    assert!(analyze("NULL = @value").is_err());
+    assert_eq!(analyze("NULL = @value"), ScalarCardinality::Many);
     for predicate in ["\"null\" = @value", "id = @id", "true = 0", "false = 1"] {
-        analyze(predicate).unwrap();
+        assert_eq!(
+            analyze(predicate),
+            ScalarCardinality::Inferred,
+            "{predicate}"
+        );
     }
 }
 
@@ -2106,12 +2107,16 @@ columns = ["notices.status", "notices.previous"]
 
 #[test]
 fn inferred_rust_bindings_distinguish_missing_null_value_and_invalid_results() {
-    let (dir, config) =
-        value_set_fixture("-- cardinality: inferred\nSELECT previous FROM notices WHERE id = @id");
+    let (dir, config) = value_set_fixture("SELECT previous FROM notices WHERE id = @id");
     write_sql_file(
         &config.source_root.join("notices.rs"),
         "find_notice.sql",
-        "-- cardinality: inferred\nSELECT id, status FROM notices WHERE id = @id",
+        "SELECT id, status FROM notices WHERE id = @id",
+    );
+    write_sql_file(
+        &config.source_root.join("notices.rs"),
+        "first_notice.sql",
+        "SELECT id, status FROM notices ORDER BY id LIMIT 1",
     );
     emit_project(&config, &analyze_project(&config).unwrap()).unwrap();
     write_cargo_manifest(dir.path().join("Cargo.toml"), "[package]\nname='marmot-inferred-runtime'\nversion='0.0.0'\nedition='2024'\n[workspace]\n[dependencies]\nrusqlite={}\n").unwrap();
@@ -2128,8 +2133,10 @@ fn optional_rows() {
     use rusqlite::{Connection, Error};
 
     let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE notices (id INTEGER PRIMARY KEY, status TEXT NOT NULL, previous TEXT);").unwrap();
+    let first: Option<FirstNoticeRow> = first_notice(&conn).unwrap();
+    assert_eq!(first, None);
     conn.execute_batch("
-        CREATE TABLE notices (id INTEGER PRIMARY KEY, status TEXT NOT NULL, previous TEXT);
         INSERT INTO notices VALUES (1, 'draft', NULL), (2, 'published', 'draft'), (3, 'invalid', 'invalid');
     ").unwrap();
     let missing: Option<Option<NoticeStatus>> = query(&conn, QueryParams { id: 99 }).unwrap();
@@ -2140,6 +2147,9 @@ fn optional_rows() {
     let row: Option<FindNoticeRow> = find_notice(&conn, FindNoticeParams { id: 2 }).unwrap();
     assert_eq!(row.unwrap().status, NoticeStatus::Published);
     assert_eq!(find_notice(&conn, FindNoticeParams { id: 99 }).unwrap(), None);
+    assert_eq!(first_notice(&conn).unwrap().unwrap().id, 1);
+    conn.execute("INSERT INTO notices VALUES (0, 'invalid', NULL)", []).unwrap();
+    assert!(matches!(first_notice(&conn), Err(Error::FromSqlConversionFailure(..))));
 
     let stale = Connection::open_in_memory().unwrap();
     stale.execute_batch("
@@ -2483,17 +2493,17 @@ mod tests {
     #[test]
     fn reads_known_nullable_and_unknown_values() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch("create table notices(id integer, status text, previous text);
+        conn.execute_batch("create table notices(id integer primary key, status text, previous text);
             insert into notices values (1, 'draft', null), (2, 'legacy', 'published');").unwrap();
-        let rows = notices::query(&conn, notices::QueryParams { id: 1 }).unwrap();
-        assert_eq!(rows[0].status, value_sets::NoticeStatus::Draft);
-        assert_eq!(rows[0].previous, None);
+        let row = notices::query(&conn, notices::QueryParams { id: 1 }).unwrap().expect("draft notice");
+        assert_eq!(row.status, value_sets::NoticeStatus::Draft);
+        assert_eq!(row.previous, None);
         let error = notices::query(&conn, notices::QueryParams { id: 2 }).unwrap_err();
         assert!(error.to_string().contains("legacy"), "{error}");
         conn.execute("insert into notices values (3, ?1, ?2)",
             rusqlite::params![value_sets::NoticeStatus::Published, Some(value_sets::NoticeStatus::Draft)]).unwrap();
-        assert_eq!(notices::query(&conn, notices::QueryParams { id: 3 }).unwrap()[0].status,
-            value_sets::NoticeStatus::Published);
+        let row = notices::query(&conn, notices::QueryParams { id: 3 }).unwrap().expect("published notice");
+        assert_eq!(row.status, value_sets::NoticeStatus::Published);
     }
 }
 "#).unwrap();
@@ -2795,6 +2805,44 @@ fn scoped_ids_require_one_shared_type_across_two_gate_owners() {
             "{output}"
         );
     }
+}
+
+#[test]
+fn proven_scoped_queries_keep_their_collection_contract() {
+    let (_dir, configs) = scoped_fixture();
+    let home = &configs[0];
+    write_sql_file(
+        &home.source_root.join("queries.rs"),
+        "find_order",
+        "-- consumes: id = scope_home::scoped_ids::ScopedOrderId\nSELECT id, status FROM orders WHERE id = @id",
+    );
+    let project = analyze_project(home).unwrap();
+    let query = project
+        .queries
+        .iter()
+        .find(|query| query.name == "find_order")
+        .unwrap();
+    assert_eq!(query.scalar_cardinality, ScalarCardinality::Many);
+    assert_eq!(
+        query.parameters[0].column_type.rust_type(),
+        "scope_home::scoped_ids::ScopedOrderId<'a>"
+    );
+
+    let gate = &configs[1];
+    let file = gate.source_root.join("queries.sql");
+    let sql = fs::read_to_string(&file)
+        .unwrap()
+        .replace("status IN ('paid', 'submitted')", "status = 'paid'");
+    fs::write(file, sql).unwrap();
+    let project = analyze_project(gate).unwrap();
+    assert_eq!(
+        project.queries[0].scalar_cardinality,
+        ScalarCardinality::Many
+    );
+    assert_eq!(
+        project.queries[0].columns[0].rust_type(),
+        "scope_home::scoped_ids::ScopedOrderId<'a>"
+    );
 }
 
 #[test]

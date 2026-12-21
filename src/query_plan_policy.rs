@@ -883,12 +883,13 @@ pub fn check_sources(
                     path: file.path.clone(),
                     source,
                 })?;
-            let blocks = crate::sqlite::blocks::parse_sql_blocks(&source).map_err(|reason| {
-                crate::Error::InvalidSqlBlock {
-                    path: file.path.clone(),
-                    reason,
-                }
-            })?;
+            let blocks =
+                crate::sqlite::blocks::parse_sql_blocks_for_checks(&source).map_err(|reason| {
+                    crate::Error::InvalidSqlBlock {
+                        path: file.path.clone(),
+                        reason,
+                    }
+                })?;
             for block in blocks {
                 let label = format!(
                     "{}#{}",
@@ -1295,6 +1296,30 @@ mod tests {
                 ))
                 .unwrap(),
             "Test"
+        );
+    }
+
+    #[test]
+    fn retiring_inferred_cardinality_preserves_statement_and_plan_identity() {
+        let sql = "-- func: find\nselect id from participants where id = @id";
+        let old = sql.replacen('\n', "\n-- cardinality: inferred\n", 1);
+        let (directory, connection, roots) = fixture(&old);
+        let policy = Policy {
+            version: 1,
+            fixed_tables: BTreeMap::new(),
+            baseline: Baseline::default(),
+            exceptions: Vec::new(),
+        };
+        let before = check_sources(&connection, &roots, directory.path(), &policy).unwrap();
+        std::fs::write(roots[0].join("people.sql"), sql).unwrap();
+        let after = check_sources(&connection, &roots, directory.path(), &policy).unwrap();
+        assert_eq!(
+            before.statements[0].source_hash,
+            after.statements[0].source_hash
+        );
+        assert_eq!(
+            before.statements[0].plan_hash,
+            after.statements[0].plan_hash
         );
     }
 

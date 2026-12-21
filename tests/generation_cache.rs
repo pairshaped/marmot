@@ -203,31 +203,40 @@ fn typescript_generation_tracks_declarations_and_owner_inputs() {
 }
 
 #[test]
-fn losing_a_unique_index_invalidates_the_cached_cardinality_proof() {
-    let fixture = Fixture::new();
-    let conn = rusqlite::Connection::open(fixture.file("db/app.sqlite")).unwrap();
-    conn.execute_batch("CREATE UNIQUE INDEX unique_item_name ON items(name);")
-        .unwrap();
-    fs::write(
-        fixture.file("src/items.sql"),
-        "-- func: find_item\n-- cardinality: inferred\nSELECT id FROM items WHERE name = @name",
-    )
-    .unwrap();
-    fixture.run(&[]);
-    assert!(fixture.run(&[]).contains("Skipped"));
-    let binding = fixture.file("src/items.generated.rs");
-    let prior = fs::read(&binding).unwrap();
+fn losing_a_cardinality_proof_regenerates_a_collection() {
+    for lose_unique_index in [true, false] {
+        let fixture = Fixture::new();
+        let conn = rusqlite::Connection::open(fixture.file("db/app.sqlite")).unwrap();
+        let companion = fixture.file("src/items.sql");
+        let original = if lose_unique_index {
+            conn.execute_batch("CREATE UNIQUE INDEX unique_item_name ON items(name);")
+                .unwrap();
+            "-- func: find_item\nSELECT id FROM items WHERE name = @name"
+        } else {
+            "-- func: find_item\nSELECT id FROM items ORDER BY id LIMIT 1"
+        };
+        fs::write(&companion, original).unwrap();
+        fixture.run(&[]);
+        assert!(fixture.run(&[]).contains("Skipped"));
+        let binding = fixture.file("src/items.generated.rs");
+        let prior = fs::read_to_string(&binding).unwrap();
+        assert!(prior.contains("Result<Option<i64>>"), "{prior}");
 
-    conn.execute_batch("DROP INDEX unique_item_name;").unwrap();
-    for flags in [&[][..], &["--check"][..]] {
-        let result = fixture.generate(flags);
-        assert!(!result.status.success());
-        let error = String::from_utf8_lossy(&result.stderr);
-        assert!(
-            error.contains("find_item") && error.contains("complete primary or unique key"),
-            "{error}"
-        );
-        assert_eq!(fs::read(&binding).unwrap(), prior);
+        if lose_unique_index {
+            conn.execute_batch("DROP INDEX unique_item_name;").unwrap();
+        } else {
+            fs::write(&companion, original.trim_end_matches(" LIMIT 1")).unwrap();
+        }
+        let stale = fixture.generate(&["--check"]);
+        assert!(!stale.status.success());
+        assert!(String::from_utf8_lossy(&stale.stderr).contains("items.generated.rs"));
+        assert_eq!(fs::read_to_string(&binding).unwrap(), prior);
+
+        assert!(!fixture.run(&[]).contains("Skipped"));
+        let updated = fs::read_to_string(&binding).unwrap();
+        assert!(updated.contains("Result<Vec<i64>>"), "{updated}");
+        fixture.run(&["--check"]);
+        assert!(fixture.run(&[]).contains("Skipped"));
     }
 }
 

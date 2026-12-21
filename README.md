@@ -325,9 +325,9 @@ dependency alongside `rusqlite`.
 
 ### Scalar cardinality
 
-A single-column query emits a list function by default. Add `-- cardinality: one`
-to emit only its `_one` function, or `-- cardinality: both` when callers need both
-forms:
+A single-column query without a cardinality proof emits a list function.
+Add `-- cardinality: one` to emit only its `_one` function, or
+`-- cardinality: both` when callers need both forms:
 
 ```sql
 -- func: item_count
@@ -335,7 +335,7 @@ forms:
 select count(*) from items;
 ```
 
-`-- cardinality: many` explicitly selects the default list form. These annotations
+`-- cardinality: many` explicitly selects the list form. These annotations
 require exactly one result column. They also work on single-column mutations with
 `RETURNING`; those functions retain the mutation-connection requirement. The
 annotation selects generated functions without changing SQL or result handling.
@@ -343,19 +343,21 @@ annotation selects generated functions without changing SQL or result handling.
 
 ### Inferred cardinality
 
-Use `-- cardinality: inferred` on a SELECT to request one optional result under
-the SQL function's usual name. It works with both single columns and rows.
+An unannotated SELECT emits an optional result under its usual function name
+when Marmot can prove it returns at most one row. This applies to both scalars
+and rows.
 
 ```sql
 -- func: find_item
--- cardinality: inferred
 SELECT id, name FROM items WHERE id = @id;
 ```
 
-Use a trailing outer `LIMIT 1` or constrain a complete unique key to fixed
-parameters or literals. The key proof requires one ordinary main table and
-a conjunction of bare-column equalities with matching collations. If the
-proof stops holding, generation fails and names the query.
+The proof uses an outer literal `LIMIT 1` or equality on a complete primary or
+unique key. The key proof requires one ordinary main table and a conjunction of
+bare-column equalities against fixed parameters or literals with matching
+collations. Without proof, the function returns a collection. If a SQL or schema
+change removes the proof, regenerate and check callers that take the first
+item of an iterator. They may still compile with the collection return type.
 
 Rust returns `Result<Option<T>>`. For a nullable scalar, `None` means no row
 and `Some(None)` means SQL NULL. TypeScript uses `undefined` for no row and

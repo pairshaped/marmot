@@ -221,7 +221,7 @@ fn statements(
     file: &Path,
 ) -> InventoryResult<BTreeMap<(String, Option<String>), Version>> {
     let source = blob(request, commit, file)?;
-    let blocks = crate::sqlite::blocks::parse_sql_blocks(&source)
+    let blocks = crate::sqlite::blocks::parse_sql_blocks_for_checks(&source)
         .map_err(|_| "Invalid raw companion SQL declarations")?;
     let label_file = file
         .strip_prefix(platform)?
@@ -628,7 +628,7 @@ mod tests {
         .unwrap();
         fs::write(
             root.join("app/src/people.sql"),
-            "-- func: unchanged\nselect 1\n\n-- func: selected\nselect id from people\n\n-- func: retired\nselect name from people\n",
+            "-- func: unchanged\n-- cardinality: inferred\nselect id from people limit 1\n\n-- func: selected\nselect id from people\n\n-- func: retired\nselect name from people\n",
         )
         .unwrap();
         git(root, &["init", "-b", "master"]);
@@ -637,7 +637,7 @@ mod tests {
         git(root, &["add", "."]);
         git(root, &["commit", "-m", "Before fixture"]);
         let base = git(root, &["rev-parse", "HEAD"]);
-        fs::write(root.join("app/src/people.sql"), "-- func: unchanged\nselect 1\n\n-- func: selected\nselect id from people where id=@id\n\n-- func: chosen\n-- columns: id, name\nselect {{column}} from people\n").unwrap();
+        fs::write(root.join("app/src/people.sql"), "-- func: unchanged\nselect id from people limit 1\n\n-- func: selected\nselect id from people where id=@id\n\n-- func: chosen\n-- columns: id, name\nselect {{column}} from people\n").unwrap();
         fs::write(
             root.join("app/src/people.generated.rs"),
             "// unrelated generated binding edits",

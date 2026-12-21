@@ -83,12 +83,13 @@ pub fn check_sources(
                     path: file.path.clone(),
                     source,
                 })?;
-            let blocks = crate::sqlite::blocks::parse_sql_blocks(&source).map_err(|reason| {
-                crate::Error::InvalidSqlBlock {
-                    path: file.path.clone(),
-                    reason,
-                }
-            })?;
+            let blocks =
+                crate::sqlite::blocks::parse_sql_blocks_for_checks(&source).map_err(|reason| {
+                    crate::Error::InvalidSqlBlock {
+                        path: file.path.clone(),
+                        reason,
+                    }
+                })?;
             for block in blocks {
                 statements += 1;
                 let label = format!(
@@ -156,7 +157,7 @@ mod tests {
         connection
     }
 
-    const OLD_SQL: &str = "-- func: find_page\nselect id, title from pages where id = @id\n\n\
+    const OLD_SQL: &str = "-- func: find_page\n-- cardinality: inferred\nselect id, title from pages where id = @id\n\n\
                            -- func: list_users\nselect id from users\n";
 
     #[test]
