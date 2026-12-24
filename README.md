@@ -364,12 +364,11 @@ and `Some(None)` means SQL NULL. TypeScript uses `undefined` for no row and
 `null` for SQL NULL. Both bindings report an error on a second row. See
 [ADR 0002](docs/adr/0002-query-model-and-emitters.md).
 
-Run `crates/marmot/bin/test-inferred-typescript` to compile and run the inferred
-TypeScript fixture. It needs Bun, the workspace Rust toolchain with cached
-Cargo dependencies, and the installed workspace TypeScript compiler at
-`apps/curling/platform/node_modules/.bin/tsc`. It generates bindings in a
-temporary directory, checks the expected TypeScript type errors, and runs
-the bindings against synthetic SQLite data.
+Run `bin/test-inferred-typescript` to compile and run the inferred TypeScript
+fixture. It needs Bun, the Rust toolchain and a TypeScript compiler: `tsc` on
+`PATH`, or set `TSC` to its path. It generates bindings in a temporary
+directory, checks the expected TypeScript type errors, and runs the bindings
+against synthetic SQLite data.
 
 ### Prepared mutation batches
 

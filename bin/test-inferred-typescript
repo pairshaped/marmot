@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-root="$(cd "$(dirname "$0")/../../.." && pwd -P)"
-compiler="$root/apps/curling/platform/node_modules/.bin/tsc"
-if [[ ! -x "$compiler" ]]; then
-    printf 'Missing the workspace TypeScript compiler at %s\n' "$compiler" >&2
+crate="$(cd "$(dirname "$0")/.." && pwd -P)"
+
+# TSC names the TypeScript compiler; otherwise the one on PATH is used.
+compiler="${TSC:-$(command -v tsc || true)}"
+if [[ -z "$compiler" || ! -x "$compiler" ]]; then
+    printf 'Missing a TypeScript compiler: put tsc on PATH or set TSC to its path.\n' >&2
     exit 1
 fi
 if ! command -v bun >/dev/null; then
@@ -12,9 +14,17 @@ if ! command -v bun >/dev/null; then
     exit 1
 fi
 
+# Inside a workspace that provides a Cargo wrapper, build through it with the
+# workspace lockfile. A standalone checkout builds with plain Cargo.
+wrapper="$crate/../../bin/cargo"
+if [[ -x "$wrapper" ]]; then
+    cargo_build=("$wrapper" build --offline --locked)
+else
+    cargo_build=(cargo build)
+fi
+
 marmot="$(
-    cd "$root"
-    bin/cargo build --offline --locked -p marmot --bin marmot --message-format=json-render-diagnostics |
+    "${cargo_build[@]}" --manifest-path "$crate/Cargo.toml" --bin marmot --message-format=json-render-diagnostics |
         bun -e '
           const artifacts = (await Bun.stdin.text()).split("\n").filter(Boolean)
             .map((line) => JSON.parse(line))
@@ -26,7 +36,7 @@ marmot="$(
 
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/marmot-inferred-typescript.XXXXXX")"
 trap 'rm -rf -- "$scratch"' EXIT
-cp "$root/crates/marmot/tests/fixtures/inferred-typescript/"* "$scratch/"
+cp "$crate/tests/fixtures/inferred-typescript/"* "$scratch/"
 cd "$scratch"
 bun -e '
   import { Database } from "bun:sqlite";
